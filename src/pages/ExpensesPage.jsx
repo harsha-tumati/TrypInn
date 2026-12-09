@@ -133,6 +133,8 @@ export default function ExpensesPage() {
         if (creditor.amount < 0.01) j++;
     }
 
+    if (isGuest) return null;
+
     return (
         <div className="expenses-page">
             {/* Header */}

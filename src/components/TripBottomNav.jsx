@@ -4,21 +4,24 @@
 import { useState } from 'react';
 import { NavLink, useParams, useLocation } from 'react-router-dom';
 import { useTrip } from '../context/TripContext';
+import { useGuestMode } from '../context/GuestModeContext';
 import { isTripClaimed } from '../utils/draftTrips';
 import { Calendar, IndianRupee, MessageCircle, BarChart3, Sparkles, MoreHorizontal, Users } from 'lucide-react';
 
 export default function TripBottomNav() {
     const { tripId } = useParams();
     const { places, selectedTrip } = useTrip();
+    const isGuest = useGuestMode();
     const { pathname } = useLocation();
     const [moreOpen, setMoreOpen] = useState(false);
 
-    // Expenses/Chat/Polls unlock only once the trip is claimed to a profile.
+    // Expenses/Chat/Polls/Members unlock only once claimed AND approved (not a guest).
     const claimed = isTripClaimed(selectedTrip);
+    const showCollab = claimed && !isGuest;
     const allTabs = [
         { to: '', icon: Sparkles, label: 'Plan', end: true },
         ...(places?.length > 0 ? [{ to: 'itinerary', icon: Calendar, label: 'Itinerary' }] : []),
-        ...(claimed ? [
+        ...(showCollab ? [
             { to: 'members', icon: Users, label: 'Members' },
             { to: 'expenses', icon: IndianRupee, label: 'Expenses' },
             { to: 'chat', icon: MessageCircle, label: 'Chat' },

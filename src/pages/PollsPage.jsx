@@ -69,6 +69,8 @@ export default function PollsPage() {
     const openPolls = polls.filter(p => p.status === 'open').length;
     const closedPolls = polls.length - openPolls;
 
+    if (isGuest) return null;
+
     return (
         <div className="page-container">
             <div className="page-header">

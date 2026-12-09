@@ -1,5 +1,6 @@
 // src/services/placesService.js
 // Uses Google Maps JavaScript API (Geocoder + PlacesService) — no CORS issues
+import { hasCoords, haversineKm as distanceKm, kmFromPath } from '../utils/geo';
 
 /**
  * Get a photo URL from a Google Place photo object.
@@ -151,15 +152,6 @@ function rememberPlaceId(key, id) {
 function placeKey(place) {
     const at = place.lat != null && place.lng != null ? `@${Number(place.lat).toFixed(3)},${Number(place.lng).toFixed(3)}` : '';
     return `${(place.name || '').trim().toLowerCase()}${at}`;
-}
-
-// Straight-line distance in km between two { lat, lng }.
-function distanceKm(a, b) {
-    const rad = (d) => (d * Math.PI) / 180;
-    const dLat = rad(b.lat - a.lat);
-    const dLng = rad(b.lng - a.lng);
-    const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
-    return 12742 * Math.asin(Math.sqrt(h));
 }
 
 // A match for a named place this far from where we expected it is a
@@ -412,6 +404,24 @@ export async function enrichPlacesWithGoogle(places, destination, { near = null 
     return Promise.all(promises);
 }
 
+const SEARCH_FIELDS = ['id', 'displayName', 'formattedAddress', 'location', 'rating', 'photos', 'types'];
+
+function mapPlaceResult(r, fallbackName = '') {
+    const photos = r.photos || [];
+    return {
+        name: typeof r.displayName === 'string' ? r.displayName : (r.displayName?.text || fallbackName),
+        description: r.formattedAddress || '',
+        lat: r.location?.lat?.() ?? null,
+        lng: r.location?.lng?.() ?? null,
+        rating: r.rating ?? null,
+        placeId: r.id,
+        imageUrls: photos.slice(0, 5).map(p => p.getURI?.({ maxWidth: 400 })).filter(Boolean),
+        imageUrl: photos[0]?.getURI?.({ maxWidth: 400 }) || null,
+        source: 'nearby',
+        category: r.types?.[0] || 'place',
+    };
+}
+
 /**
  * Search for nearby places using Google Places JS API Text Search.
  */
@@ -422,27 +432,91 @@ export async function searchNearby({ lat, lng, query, radius = 2000 }) {
     try {
         const { places } = await Place.searchByText({
             textQuery: query,
-            fields: ['id', 'displayName', 'formattedAddress', 'location', 'rating', 'photos', 'types'],
+            fields: SEARCH_FIELDS,
             locationBias: { center: { lat, lng }, radius },
             maxResultCount: 12,
         });
-        return (places || []).map((r) => {
-            const photos = r.photos || [];
-            return {
-                name: typeof r.displayName === 'string' ? r.displayName : (r.displayName?.text || query),
-                description: r.formattedAddress || '',
-                lat: r.location?.lat?.() ?? null,
-                lng: r.location?.lng?.() ?? null,
-                rating: r.rating ?? null,
-                placeId: r.id,
-                imageUrls: photos.slice(0, 5).map(p => p.getURI?.({ maxWidth: 400 })).filter(Boolean),
-                imageUrl: photos[0]?.getURI?.({ maxWidth: 400 }) || null,
-                source: 'nearby',
-                category: r.types?.[0] || 'place',
-            };
-        });
+        return (places || []).map((r) => mapPlaceResult(r, query));
     } catch (e) {
         console.warn('searchNearby failed for', query, e);
+        return [];
+    }
+}
+
+/** Samples `count` evenly spaced { lat, lng } points along a polyline. */
+function sampleRoutePoints(line, cum, count) {
+    const total = cum[cum.length - 1];
+    if (count <= 1 || total <= 0) return [{ lat: line[0].lat, lng: line[0].lng }];
+    const out = [];
+    let seg = 0;
+    for (let i = 0; i < count; i++) {
+        const target = (total * i) / (count - 1);
+        while (seg < cum.length - 2 && cum[seg + 1] < target) seg++;
+        const segLen = cum[seg + 1] - cum[seg];
+        const t = segLen > 0 ? (target - cum[seg]) / segLen : 0;
+        out.push({
+            lat: line[seg].lat + (line[seg + 1].lat - line[seg].lat) * t,
+            lng: line[seg].lng + (line[seg + 1].lng - line[seg].lng) * t,
+        });
+    }
+    return out;
+}
+
+/**
+ * Search for places matching `query` along the full driving route (polyline or
+ * ordered stops), deduplicated and sorted by proximity to the route.
+ */
+export async function searchAlongRoute({ points = [], path = null, query }) {
+    const q = (query || '').trim();
+    const rawLine = (path?.length >= 2 ? path : points).filter(hasCoords);
+    if (!q || !rawLine.length) return [];
+    if (rawLine.length === 1) {
+        return searchNearby({ lat: rawLine[0].lat, lng: rawLine[0].lng, query: q, radius: 10000 });
+    }
+    const cum = [0];
+    for (let i = 1; i < rawLine.length; i++) {
+        cum.push(cum[i - 1] + distanceKm(rawLine[i - 1], rawLine[i]));
+    }
+    const totalKm = cum[cum.length - 1];
+    if (totalKm < 1) {
+        return searchNearby({ lat: rawLine[0].lat, lng: rawLine[0].lng, query: q, radius: 5000 });
+    }
+    const Place = (await getPlacesLib())?.Place;
+    if (!Place) return [];
+
+    const sampleCount = totalKm <= 20 ? 2 : Math.min(5, Math.max(2, Math.ceil(totalKm / 40) + 1));
+    const centers = sampleRoutePoints(rawLine, cum, sampleCount);
+    const radius = Math.min(50000, Math.max(8000, Math.round((totalKm * 1000) / (sampleCount * 1.4))));
+
+    try {
+        const responses = await Promise.allSettled(
+            centers.map((center) => Place.searchByText({
+                textQuery: q,
+                fields: SEARCH_FIELDS,
+                locationBias: { center, radius },
+                maxResultCount: 10,
+            })),
+        );
+        const seen = new Set();
+        const combined = [];
+        for (const res of responses) {
+            if (res.status !== 'fulfilled') continue;
+            for (const raw of res.value.places || []) {
+                const item = mapPlaceResult(raw, q);
+                const key = item.placeId || `${item.name.toLowerCase()}@${item.lat?.toFixed(4) ?? ''},${item.lng?.toFixed(4) ?? ''}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                const routeDistanceKm = hasCoords(item) ? kmFromPath(item, rawLine) : null;
+                combined.push({ ...item, routeDistanceKm });
+            }
+        }
+        const maxDetourKm = Math.max(25, Math.min(60, totalKm * 0.25));
+        const along = combined.filter(r => r.routeDistanceKm == null || r.routeDistanceKm <= maxDetourKm);
+        const withinBroad = along.length ? along : combined.filter(r => r.routeDistanceKm == null || r.routeDistanceKm <= 100);
+        const pool = withinBroad.length ? withinBroad : combined;
+        return pool.sort((a, b) => (a.routeDistanceKm ?? Infinity) - (b.routeDistanceKm ?? Infinity));
+    } catch (e) {
+        console.warn('searchAlongRoute failed for', q, e);
         return [];
     }
 }

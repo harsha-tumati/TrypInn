@@ -32,7 +32,7 @@ const PublicTripsPage = lazy(() => import('./pages/PublicTripsPage'));
 import { isTripClaimed } from './utils/draftTrips';
 
 import { Users, LogIn, Loader, Clock } from 'lucide-react';
-import { GuestModeProvider } from './context/GuestModeContext';
+import { GuestModeProvider, useGuestMode } from './context/GuestModeContext';
 
 // ── Suspense fallback ────────────────────────────────────────────────
 function RouteFallback() {
@@ -124,25 +124,20 @@ function GuestJoinBanner({ inviteCode }) {
 
 function TripLayout() {
     const { tripId } = useParams();
-    const { selectedTrip, setSelectedTrip, members } = useTrip();
+    const { selectedTrip, setSelectedTrip, members, membersReady } = useTrip();
     const { user } = useAuth();
     const [searchParams] = useSearchParams();
     const inviteCodeParam = searchParams.get('invite');
 
     const claimed = isTripClaimed(selectedTrip);
 
-    // Calculate if they are a guest
-    let isGuest = false;
-    if (claimed) {
-        if (!user) {
-            isGuest = true;
-        } else {
-            const userIsMember = members.some(m => m.uid === user.uid);
-            // Wait for members to load before declaring them a guest, 
-            // UNLESS they explicitly have an invite code in the URL.
-            isGuest = !userIsMember && (members.length > 0 || !!inviteCodeParam);
-        }
-    }
+    // A claimed trip treats anyone not yet confirmed as a member (or creator)
+    // as a guest, so guests never flash private tabs or editing controls.
+    const userIsMember = !!user && !!selectedTrip && (
+        selectedTrip.createdBy === user.uid || members.some(m => m.uid === user.uid)
+    );
+    const isGuest = claimed && (!user || !userIsMember);
+    const showGuestBanner = isGuest && (!user || membersReady || !!inviteCodeParam);
 
     // Keep the trip live. A one-off read left every screen showing the trip
     // as it was when opened — Start Navigation wrote status 'active' and the
@@ -179,7 +174,7 @@ function TripLayout() {
         <GuestModeProvider isGuest={isGuest}>
             <div className="trip-layout-modern">
                 <TripTopNav />
-                {isGuest && <GuestJoinBanner inviteCode={activeInviteCode} />}
+                {showGuestBanner && <GuestJoinBanner inviteCode={activeInviteCode} />}
                 <div className="trip-content-modern">
                     <Outlet />
                 </div>
@@ -196,16 +191,16 @@ function MapRouteRedirect() {
     return <Navigate to={`/trip/${tripId}`} replace />;
 }
 
-// Expenses, Chat and Polls are collaborative — they unlock only once a draft
-// trip is claimed to a profile AND the user is logged in.
+// Expenses, Chat, Polls and Members are collaborative — they unlock only once
+// a draft trip is claimed AND the viewer is an approved member of the trip.
 function ClaimedRoute() {
     const { tripId } = useParams();
-    const { selectedTrip } = useTrip();
+    const { selectedTrip, membersReady } = useTrip();
     const { user } = useAuth();
-    const { pathname, search } = useLocation();
+    const isGuest = useGuestMode();
 
-    // Trip not loaded yet (e.g. deep link) — wait rather than redirect early.
-    if (!selectedTrip || selectedTrip.id !== tripId) {
+    // Trip or membership not loaded yet — wait rather than redirect or leak early.
+    if (!selectedTrip || selectedTrip.id !== tripId || (isTripClaimed(selectedTrip) && user && selectedTrip.createdBy !== user.uid && !membersReady)) {
         return (
             <div style={{ minHeight: '60vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                 <div className="spinner" />
@@ -214,6 +209,9 @@ function ClaimedRoute() {
     }
     if (!isTripClaimed(selectedTrip)) {
         return <Navigate to={`/trip/${tripId}/itinerary`} replace />;
+    }
+    if (isGuest) {
+        return <Navigate to={`/trip/${tripId}`} replace />;
     }
     return <Outlet />;
 }

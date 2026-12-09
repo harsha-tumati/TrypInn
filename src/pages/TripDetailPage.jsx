@@ -5,6 +5,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { useTrip } from '../context/TripContext';
 import { useAuth } from '../context/AuthContext';
+import { useGuestMode } from '../context/GuestModeContext';
 import { Map, AdvancedMarker, Pin, InfoWindow } from '@vis.gl/react-google-maps';
 import { getEnRouteSuggestions } from '../config/openai';
 import { enrichPlacesWithGoogle, searchNearby, reverseGeocode, getPersonalRoute, getPlaceDetails, findPlaceIdNear } from '../services/placesService';
@@ -72,6 +73,7 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
     usePageSeo({ title: 'Trip Map', robots: 'noindex, nofollow' });
     const { selectedTrip, setSelectedTrip, places, routeResult, setRouteResult, members } = useTrip();
     const { user } = useAuth();
+    const isGuest = useGuestMode();
     const isMobile = useIsMobile();
 
     const [loadingEnRoute, setLoadingEnRoute] = useState(false);
@@ -113,6 +115,7 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
     const allMapPlaces = useMemo(() => places.filter((p) => p.lat), [places]);
 
     const handleMovePlace = async (index, direction) => {
+        if (isGuest) return;
         if (direction === -1 && index === 0) return;
         if (direction === 1 && index === places.length - 1) return;
 
@@ -140,7 +143,7 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
             const result = await getOptimizedRoute(selectedPlaces, trip.startingPoint || null, opt, trip.endingPoint || null);
             if (result) {
                 setRouteResult(result.directionsResult);
-                if (opt && result.directionsResult.customOrderedPlaces) {
+                if (!isGuest && opt && result.directionsResult.customOrderedPlaces) {
                     const orderedIds = result.directionsResult.customOrderedPlaces
                         .map(p => p.id)
                         .filter(id => id);
@@ -159,6 +162,7 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
     }
 
     const handleToggleOptimize = async () => {
+        if (isGuest) return;
         const newVal = !isOptimized;
         setSelectedTrip({ ...trip, routeConfig: { ...trip.routeConfig, optimize: newVal } });
         await updateRouteConfig(trip.id, { optimize: newVal });
@@ -404,6 +408,7 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
 
     async function handleNearbySearch(e) {
         e?.preventDefault();
+        if (isGuest) return;
         const query = e?.target?.elements?.nearby?.value;
         if (!query || !query.trim()) return;
         setLoadingNearby(true);
@@ -421,7 +426,7 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
     }
 
     async function handlePlaceSelected(place) {
-        if (!place) return;
+        if (isGuest || !place) return;
         setAddingLoc(true);
         try {
             await addPlaces(trip.id, [{
@@ -469,14 +474,17 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
     */
 
     async function toggleSelect(place) {
+        if (isGuest) return;
         await updatePlace(place.id, { skipInRoute: inRoute(place) });
     }
 
     async function addNearbyToMap(place) {
+        if (isGuest) return;
         await addPlaces(trip.id, [{ ...place, selected: false }]);
     }
 
     async function handleCreatePoll() {
+        if (isGuest) return;
         if (!user) { setRouteError('Sign in to create a poll.'); return; }
         if (pollPlaces.length < 2) { setRouteError('Select at least 2 places for a poll.'); return; }
         if (!pollTitle.trim()) { setRouteError('Enter a poll title.'); return; }
@@ -487,6 +495,7 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
     }
 
     function togglePollPlace(placeId) {
+        if (isGuest) return;
         setPollPlaces((prev) => prev.includes(placeId) ? prev.filter((id) => id !== placeId) : [...prev, placeId]);
     }
 
@@ -507,6 +516,7 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
     });
 
     async function startNavigation() {
+        if (isGuest) return;
         if (!routeResult) {
             setRouteError('Add at least two places with a location to build a route first.');
             setBottomTab('places');
@@ -525,11 +535,14 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
     }
 
     async function endNavigation() {
+        if (isGuest) return;
         setIsTrackingLocation(false);
         try { await updateTripStatus(trip.id, 'planning'); }
         catch { setRouteError('Could not end the trip. Please try again.'); }
     }
 
+    const visibleTabs = isGuest ? TABS.filter(t => t.id !== 'nearby') : TABS;
+    const activeTab = isGuest && bottomTab === 'nearby' ? 'places' : bottomTab;
     const selectTab = (id) => { setBottomTab(id); if (sheetSnap === 'peek') setSheetSnap('half'); };
 
     const routeDistanceKm = routeResult
@@ -610,7 +623,7 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
                     </AdvancedMarker>
                 ))}
                 */}
-                {nearbyResults.map((p, i) => (
+                {!isGuest && nearbyResults.map((p, i) => (
                     <AdvancedMarker key={`nearby_${i}`} position={{ lat: p.lat, lng: p.lng }} title={p.name}>
                         <Pin background={markerColors.nearby} glyphColor="#fff" borderColor="transparent" />
                     </AdvancedMarker>
@@ -635,43 +648,45 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
                                     🚗 {detourInfo}
                                 </p>
                             )}
-                            {!selectedPlace.isTemp && (
+                            {!isGuest && !selectedPlace.isTemp && (
                                 <p style={{ fontSize: 11, color: inRoute(selectedPlace) ? '#16a34a' : '#888', marginBottom: 6 }}>
                                     {inRoute(selectedPlace) ? '✅ On the route' : 'Not on the route — tap its card to add it'}
                                 </p>
                             )}
-                            <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
-                                {selectedPlace.isTemp ? (
-                                    <>
-                                        <button type="button" className="btn btn-primary btn-sm" style={{ flex: 1, fontSize: 12, minHeight: 40 }}
-                                            onClick={async () => {
-                                                await addPlaces(trip.id, [selectedPlace]);
-                                                setTemporarySuggestions(prev => prev.filter(p => p.name !== selectedPlace.name));
-                                                setSelectedPlace(null);
-                                            }}>
-                                            + Add to trip
-                                        </button>
-                                        <button type="button" className="btn btn-danger btn-sm" style={{ fontSize: 12, minHeight: 40 }}
-                                            onClick={() => {
-                                                setTemporarySuggestions(prev => prev.filter(p => p.name !== selectedPlace.name));
-                                                setSelectedPlace(null);
-                                            }}>
-                                            Dismiss
-                                        </button>
-                                    </>
-                                ) : (
-                                    <>
-                                        <button type="button" className="btn btn-secondary btn-sm" style={{ flex: 1, fontSize: 12, minHeight: 40 }}
-                                            onClick={() => togglePollPlace(selectedPlace.id)}>
-                                            {pollPlaces.includes(selectedPlace.id) ? '🗳 In poll' : '+ Add to poll'}
-                                        </button>
-                                        <button type="button" className="btn btn-danger btn-sm" aria-label="Remove place" style={{ fontSize: 12, minHeight: 40, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-                                            onClick={() => { setConfirmDeletePlace(selectedPlace); setSelectedPlace(null); }}>
-                                            <Trash2 size={14} />
-                                        </button>
-                                    </>
-                                )}
-                            </div>
+                            {!isGuest && (
+                                <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                                    {selectedPlace.isTemp ? (
+                                        <>
+                                            <button type="button" className="btn btn-primary btn-sm" style={{ flex: 1, fontSize: 12, minHeight: 40 }}
+                                                onClick={async () => {
+                                                    await addPlaces(trip.id, [selectedPlace]);
+                                                    setTemporarySuggestions(prev => prev.filter(p => p.name !== selectedPlace.name));
+                                                    setSelectedPlace(null);
+                                                }}>
+                                                + Add to trip
+                                            </button>
+                                            <button type="button" className="btn btn-danger btn-sm" style={{ fontSize: 12, minHeight: 40 }}
+                                                onClick={() => {
+                                                    setTemporarySuggestions(prev => prev.filter(p => p.name !== selectedPlace.name));
+                                                    setSelectedPlace(null);
+                                                }}>
+                                                Dismiss
+                                            </button>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <button type="button" className="btn btn-secondary btn-sm" style={{ flex: 1, fontSize: 12, minHeight: 40 }}
+                                                onClick={() => togglePollPlace(selectedPlace.id)}>
+                                                {pollPlaces.includes(selectedPlace.id) ? '🗳 In poll' : '+ Add to poll'}
+                                            </button>
+                                            <button type="button" className="btn btn-danger btn-sm" aria-label="Remove place" style={{ fontSize: 12, minHeight: 40, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                                                onClick={() => { setConfirmDeletePlace(selectedPlace); setSelectedPlace(null); }}>
+                                                <Trash2 size={14} />
+                                            </button>
+                                        </>
+                                    )}
+                                </div>
+                            )}
                         </div>
                     </InfoWindow>
                 )}
@@ -742,7 +757,7 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
                     <LocateFixed size={14} aria-hidden="true" /> Broadcasting location
                 </div>
             )}
-            {trip.status === 'active' && user && !myLocation && !isTrackingLocation && (
+            {trip.status === 'active' && !isGuest && user && !myLocation && !isTrackingLocation && (
                 <div className="tm-toast tm-toast-live" style={{ cursor: 'pointer' }} onClick={() => setIsTrackingLocation(true)} role="button" tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && setIsTrackingLocation(true)}>
                     <LocateFixed size={14} aria-hidden="true" /> Start Live Navigation
                 </div>
@@ -757,12 +772,12 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
             {/* Bottom sheet */}
             <BottomSheet snap={sheetSnap} onSnapChange={setSheetSnap}>
                 <div className="tm-tabs" role="tablist">
-                    {TABS.map(t => (
+                    {visibleTabs.map(t => (
                         <button type="button"
                             key={t.id}
                             role="tab"
-                            aria-selected={bottomTab === t.id}
-                            className={`tm-tab${bottomTab === t.id ? ' active' : ''}`}
+                            aria-selected={activeTab === t.id}
+                            className={`tm-tab${activeTab === t.id ? ' active' : ''}`}
                             onClick={() => selectTab(t.id)}
                         >
                             <span className="tm-tab-ico" aria-hidden="true">{t.icon}</span>
@@ -775,28 +790,35 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
                 </div>
 
                 <div className="tm-sheet-body">
-                    {bottomTab === 'places' && (
+                    {activeTab === 'places' && (
                         <>
-                            <div style={{ position: 'relative', marginBottom: 14 }}>
-                                {/* PlaceAutocomplete draws its own search icon. */}
-                                <PlaceAutocomplete
-                                    onPlaceSelected={handlePlaceSelected}
-                                    placeholder="Search a place to add…"
-                                    style={{ width: '100%', background: 'var(--paper)', border: '1px solid var(--line-strong)', borderRadius: 12 }}
-                                />
-                                {addingLoc && <div className="spinner spinner-sm" style={{ position: 'absolute', right: 12, top: '50%', transform: 'translateY(-50%)' }} />}
-                            </div>
+                            {!isGuest && (
+                                <div style={{ position: 'relative', marginBottom: 14 }}>
+                                    {/* PlaceAutocomplete draws its own search icon. */}
+                                    <PlaceAutocomplete
+                                        onPlaceSelected={handlePlaceSelected}
+                                        placeholder="Search a place to add…"
+                                        style={{ width: '100%', background: 'var(--paper)', border: '1px solid var(--line-strong)', borderRadius: 12 }}
+                                    />
+                                    {addingLoc && <div className="spinner spinner-sm" style={{ position: 'absolute', right: 12, top: '50%', transform: 'translateY(-50%)' }} />}
+                                </div>
+                            )}
 
                             {places.length === 0 ? (
                                 <div className="tm-empty">
                                     <span style={{ fontSize: 38 }}>📍</span>
                                     <strong>No places yet</strong>
-                                    <span>Tap the map or search above to add places.</span>
+                                    <span>{isGuest ? 'No places added to this trip yet.' : 'Tap the map or search above to add places.'}</span>
                                 </div>
                             ) : (
                                 <div className="tm-list">
                                     {places.map((p, index) => (
-                                        <div key={p.id} className={`tm-card${inRoute(p) && p.lat ? ' selected' : ' off-route'}`} onClick={() => toggleSelect(p)} title={inRoute(p) ? 'Tap to take off the route' : 'Tap to add to the route'}>
+                                        <div
+                                            key={p.id}
+                                            className={`tm-card${isGuest ? '' : (inRoute(p) && p.lat ? ' selected' : ' off-route')}`}
+                                            onClick={isGuest ? () => p.lat && showOnMap(p) : () => toggleSelect(p)}
+                                            title={isGuest ? (p.lat ? 'Show on map' : undefined) : (inRoute(p) ? 'Tap to take off the route' : 'Tap to add to the route')}
+                                        >
                                             <PlaceThumb place={p} size={60} />
                                             <div className="tm-card-main">
                                                 <div className="tm-card-name">{p.name}</div>
@@ -804,19 +826,25 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
                                                 <div className="tm-card-meta">
                                                     <span className="tm-chip" style={{ textTransform: 'capitalize' }}>{p.category || 'place'}</span>
                                                     {p.rating && <span className="tm-chip amber">⭐ {p.rating}</span>}
-                                                    <span className={`tm-chip${inRoute(p) && p.lat ? ' on' : ''}`}>{!p.lat ? 'No location' : inRoute(p) ? '✓ On route' : 'Off route'}</span>
+                                                    {!isGuest && (
+                                                        <span className={`tm-chip${inRoute(p) && p.lat ? ' on' : ''}`}>{!p.lat ? 'No location' : inRoute(p) ? '✓ On route' : 'Off route'}</span>
+                                                    )}
                                                 </div>
                                             </div>
                                             <div className="tm-card-actions" onClick={(e) => e.stopPropagation()}>
                                                 {p.lat && (
                                                     <button type="button" className="tm-icon-btn" onClick={() => showOnMap(p)} aria-label={`Show ${p.name} on the map`} title="Show on map"><Crosshair size={15} /></button>
                                                 )}
-                                                <button type="button" className="tm-icon-btn" onClick={() => handleMovePlace(index, -1)} disabled={index === 0} aria-label="Move up"><ArrowUp size={15} /></button>
-                                                <button type="button" className="tm-icon-btn" onClick={() => handleMovePlace(index, 1)} disabled={index === places.length - 1} aria-label="Move down"><ArrowDown size={15} /></button>
-                                                <button type="button" className="tm-icon-btn" onClick={() => togglePollPlace(p.id)} aria-label="Add to poll" title={pollPlaces.includes(p.id) ? 'In poll' : 'Add to poll'}>
-                                                    <span style={{ fontSize: 14 }}>{pollPlaces.includes(p.id) ? '🗳' : '＋'}</span>
-                                                </button>
-                                                <button type="button" className="tm-icon-btn danger" onClick={() => setConfirmDeletePlace(p)} aria-label={`Remove ${p.name}`}><Trash2 size={15} /></button>
+                                                {!isGuest && (
+                                                    <>
+                                                        <button type="button" className="tm-icon-btn" onClick={() => handleMovePlace(index, -1)} disabled={index === 0} aria-label="Move up"><ArrowUp size={15} /></button>
+                                                        <button type="button" className="tm-icon-btn" onClick={() => handleMovePlace(index, 1)} disabled={index === places.length - 1} aria-label="Move down"><ArrowDown size={15} /></button>
+                                                        <button type="button" className="tm-icon-btn" onClick={() => togglePollPlace(p.id)} aria-label="Add to poll" title={pollPlaces.includes(p.id) ? 'In poll' : 'Add to poll'}>
+                                                            <span style={{ fontSize: 14 }}>{pollPlaces.includes(p.id) ? '🗳' : '＋'}</span>
+                                                        </button>
+                                                        <button type="button" className="tm-icon-btn danger" onClick={() => setConfirmDeletePlace(p)} aria-label={`Remove ${p.name}`}><Trash2 size={15} /></button>
+                                                    </>
+                                                )}
                                             </div>
                                         </div>
                                     ))}
@@ -825,7 +853,7 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
                         </>
                     )}
 
-                    {bottomTab === 'route' && (
+                    {activeTab === 'route' && (
                         routeResult ? (
                             <>
                                 <div className="tm-stats">
@@ -879,7 +907,7 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
                     )}
                     */}
 
-                    {bottomTab === 'nearby' && (
+                    {!isGuest && activeTab === 'nearby' && (
                         <>
                             <form id="nearby-form" onSubmit={handleNearbySearch} style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
                                 <input className="input-field" name="nearby" placeholder="cafe, museum, beach…" style={{ flex: 1, minHeight: 46 }} />
@@ -989,9 +1017,11 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
                                     <Navigation size={16} aria-hidden="true" /> Open in Google Maps
                                 </a>
                             )}
-                            <button type="button" className="btn btn-danger" style={googleMapsUrl ? undefined : { flex: 1 }} onClick={endNavigation}>
-                                <StopCircle size={16} aria-hidden="true" /> End
-                            </button>
+                            {!isGuest && (
+                                <button type="button" className="btn btn-danger" style={googleMapsUrl ? undefined : { flex: 1 }} onClick={endNavigation}>
+                                    <StopCircle size={16} aria-hidden="true" /> End
+                                </button>
+                            )}
                         </>
                     )}
                     {trip.status !== 'active' && fullRoute.url && (
@@ -1006,7 +1036,9 @@ export default function MapView({ onExitMap, exitLabel = 'Back' }) {
                             <ExternalLink size={16} aria-hidden="true" /> {fullRoute.truncated ? 'Google Maps (first 10)' : 'Open in Google Maps'}
                         </a>
                     )}
-                    <button type="button" className="btn btn-secondary" style={trip.status === 'active' || fullRoute.url ? undefined : { flex: 1 }} onClick={() => setShareOpen(true)}>Share</button>
+                    {!isGuest && (
+                        <button type="button" className="btn btn-secondary" style={trip.status === 'active' || fullRoute.url ? undefined : { flex: 1 }} onClick={() => setShareOpen(true)}>Share</button>
+                    )}
                 </div>
             </BottomSheet>
 

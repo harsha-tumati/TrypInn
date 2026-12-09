@@ -35,13 +35,14 @@ export default function TripTopNav() {
 
     // Map is intentionally not a tab — it's a floating toggle inside the
     // Plan and Itinerary screens (see MapToggleButton).
-    // Expenses, Chat and Polls are collaborative — they appear only once the
-    // trip is claimed to a profile ("Add to my profile" on the itinerary).
+    // Expenses, Chat, Polls and Members are collaborative — they appear only
+    // once the trip is claimed AND the viewer is an approved member (not a guest).
     const claimed = isTripClaimed(selectedTrip);
+    const showCollab = claimed && !isGuest;
     const tabs = [
         { to: '', icon: Sparkles, label: 'Plan', end: true },
         ...(places?.length > 0 ? [{ to: 'itinerary', icon: Calendar, label: 'Itinerary' }] : []),
-        ...(claimed ? [
+        ...(showCollab ? [
             { to: 'members', icon: Users, label: 'Members' },
             { to: 'expenses', icon: IndianRupee, label: 'Expenses' },
             { to: 'chat', icon: MessageCircle, label: 'Chat' },
