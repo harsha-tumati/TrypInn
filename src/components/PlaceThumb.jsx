@@ -29,7 +29,7 @@ function scrollParent(el) {
     return null;
 }
 
-export default function PlaceThumb({ place, size = 60, radius = 12, className = '' }) {
+export default function PlaceThumb({ place, size = 60, width, height, radius = 12, className = '' }) {
     const directSrc = place?.imageUrl || place?.imageUrls?.[0] || null;
     const placeKey = place?.id ?? place?.name ?? '';
     const [fetched, setFetched] = useState(null);
@@ -84,12 +84,14 @@ export default function PlaceThumb({ place, size = 60, radius = 12, className = 
     }, [needsLookup, nearView, place?.name, place?.googlePlaceId, place?.lat, place?.lng]);
 
     const showImg = !!src;
+    const w = width ?? size;
+    const h = height ?? size;
 
     return (
         <div
             ref={boxRef}
             className={`place-thumb${className ? ' ' + className : ''}`}
-            style={{ width: size, height: size, borderRadius: radius, fontSize: Math.round(size * 0.42) }}
+            style={{ width: w, height: h, borderRadius: radius, fontSize: Math.round(Math.min(w, h) * 0.42) }}
         >
             {showImg ? (
                 <img
@@ -97,8 +99,8 @@ export default function PlaceThumb({ place, size = 60, radius = 12, className = 
                     alt={place?.name || ''}
                     loading="lazy"
                     decoding="async"
-                    width={size}
-                    height={size}
+                    width={w}
+                    height={h}
                     onError={() => setFailed(src === directSrc && !failed ? 'direct' : 'all')}
                 />
             ) : (

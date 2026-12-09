@@ -7,7 +7,7 @@ import { getPlaceVisitDurations } from '../config/openai';
 import { addPlaces, updatePlaceOrder, updatePlaceDuration, updateRouteConfig, updateTrip } from '../services/firestoreService';
 import { useGuestMode } from '../context/GuestModeContext';
 import LocationAutocomplete from '../components/LocationAutocomplete';
-import { GripVertical, Clock, MapPin, ArrowRight, ChevronUp, ChevronDown, Map as MapIcon, Pencil, RotateCcw, Compass } from 'lucide-react';
+import { GripVertical, Clock, MapPin, ArrowRight, ChevronUp, ChevronDown, Map as MapIcon, Pencil, RotateCcw, Compass, ExternalLink } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
 import DraftClaimBanner from '../components/DraftClaimBanner';
 import { useMapsLibrary } from '@vis.gl/react-google-maps';
@@ -23,6 +23,8 @@ import usePageSeo from '../hooks/usePageSeo';
 import { isAmong } from '../utils/placeMatch';
 import { routeLegs, routeStopsFor, moreRouteStopsFor, prefetchRouteLegs } from '../utils/routeStopsPrefetch';
 import { prefetchRegion } from '../utils/regionPrefetch';
+import { googleMapsRouteUrl } from '../utils/googleMapsRoute';
+import { findPlaceIdNear } from '../services/placesService';
 
 // ── Keeping the schedule steady ─────────────────────────────────────────────
 // Leaving this tab unmounts the page. Without help it came back blank and
@@ -1352,6 +1354,35 @@ function ItineraryContent({ onOpenMap }) {
         }));
     }, [activeView, timeline, dayGroups]);
 
+    const mapsRouteArgs = useMemo(() => {
+        if (activeView === 'full') {
+            const start = selectedTrip?.startingPoint ? { ...selectedTrip.startingPoint, id: 'start-point' } : null;
+            const end = selectedTrip?.endingPoint ? { ...selectedTrip.endingPoint, id: 'end-point' } : start;
+            return { start, stops: orderedPlaces, end };
+        }
+        return { start: null, stops: visibleTimeline.map(it => it.place), end: null };
+    }, [activeView, selectedTrip?.startingPoint, selectedTrip?.endingPoint, orderedPlaces, visibleTimeline]);
+
+    const [foundPlaceIds, setFoundPlaceIds] = useState({});
+    const idLookupKey = JSON.stringify(
+        [mapsRouteArgs.start, ...mapsRouteArgs.stops, mapsRouteArgs.end]
+            .filter(p => p && p.lat != null && p.name && !p.googlePlaceId && !p.placeId)
+            .slice(0, 10)
+            .map(p => ({ id: p.id, name: p.name, lat: p.lat, lng: p.lng })),
+    );
+    useEffect(() => {
+        const missing = JSON.parse(idLookupKey);
+        if (!missing.length) return;
+        let alive = true;
+        Promise.all(missing.map(async p => [p.id, await findPlaceIdNear(p).catch(() => null)]))
+            .then(pairs => {
+                const ids = Object.fromEntries(pairs.filter(([, v]) => v));
+                if (alive && Object.keys(ids).length) setFoundPlaceIds(prev => ({ ...prev, ...ids }));
+            });
+        return () => { alive = false; };
+    }, [idLookupKey]);
+    const mapsRoute = googleMapsRouteUrl({ ...mapsRouteArgs, placeIds: foundPlaceIds });
+
     const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     const formatTabDate = (d) => d ? `${MONTHS_SHORT[d.getMonth()]} ${d.getDate()} · ${WEEKDAYS[d.getDay()]}` : '';
@@ -1361,16 +1392,35 @@ function ItineraryContent({ onOpenMap }) {
             {/* Left Main Area */}
             <div className="itinerary-main" style={{ padding: isMobile ? '20px 16px' : '36px 44px', overflowX: 'hidden' }}>
                 <DraftClaimBanner returnTo={`/trip/${tripId}/itinerary`} />
-                <div className="trip-head">
+                <div className="trip-head" style={isMobile ? { flexDirection: 'column', alignItems: 'stretch' } : undefined}>
                     <div className="trip-head-text">
                         <span className="eyebrow" style={{ color: 'var(--color-teal)' }}>Day by day</span>
                         <h1 className="trip-head-title">Your itinerary.</h1>
                         <p className="trip-head-sub">Smart scheduling with intelligent breaks, driving times, and automatic day splits.</p>
                     </div>
-                    {onOpenMap && (
-                        <button type="button" className="trip-map-btn" onClick={onOpenMap} aria-label="Open map view">
-                            <MapIcon size={16} aria-hidden="true" /> Map
-                        </button>
+                    {(mapsRoute.url || onOpenMap) && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0, flexWrap: 'wrap' }}>
+                            {mapsRoute.url && (
+                                <a
+                                    className="trip-map-btn"
+                                    href={mapsRoute.url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    title={mapsRoute.truncated
+                                        ? `Google Maps takes 10 points — this opens the first 10 of ${mapsRoute.total}. Switch to a Day tab to open that day's stops.`
+                                        : 'Open these stops in Google Maps'}
+                                    style={{ textDecoration: 'none' }}
+                                >
+                                    <ExternalLink size={15} aria-hidden="true" />
+                                    {mapsRoute.truncated ? 'Google Maps (first 10)' : 'Open in Google Maps'}
+                                </a>
+                            )}
+                            {onOpenMap && (
+                                <button type="button" className="trip-map-btn" onClick={onOpenMap} aria-label="Open map view">
+                                    <MapIcon size={16} aria-hidden="true" /> Map
+                                </button>
+                            )}
+                        </div>
                     )}
                 </div>
 
