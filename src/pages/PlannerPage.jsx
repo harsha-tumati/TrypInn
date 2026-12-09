@@ -14,7 +14,7 @@ import { getRegionPlaces, getRouteMustVisits } from '../config/openai';
 import { useMapsLibrary } from '@vis.gl/react-google-maps';
 import MapsProvider from '../components/MapsProvider';
 import { MAPS_ENABLED } from '../config/maps';
-import { Plus, X, Clock, ChevronRight, Loader, Star, Route, ArrowUp, ArrowDown, Map as MapIcon, MapPin, Calendar, Pencil, Check, Compass, Search, Vote, GripVertical } from 'lucide-react';
+import { Plus, X, Clock, ChevronRight, Loader, Star, Route, ArrowUp, ArrowDown, Map as MapIcon, MapPin, Calendar, Pencil, Check, Compass, Search, Vote, GripVertical, ExternalLink } from 'lucide-react';
 import ReadMore from '../components/ReadMore';
 import Modal from '../components/Modal';
 import { formatDate } from '../utils/dateHelpers';
@@ -428,6 +428,16 @@ function StopDescription({ text }) {
   );
 }
 
+// Build a Google Search URL for a stop, appending its region when not already in the name
+function stopGoogleSearchUrl(stop) {
+  const name = (stop?.name || '').trim();
+  const group = (stop?.group || '').trim();
+  const query = group && !name.toLowerCase().includes(group.toLowerCase())
+    ? `${name}, ${group}`
+    : name;
+  return `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+}
+
 // ── Haversine detour calculator ─────────────────────────────────────────────
 function haversineKm(lat1, lng1, lat2, lng2) {
   const R = 6371;
@@ -732,6 +742,39 @@ function PlannerContent({ onOpenMap }) {
   const [nearbyQuery, setNearbyQuery] = useState('');
   const [nearbyResults, setNearbyResults] = useState([]);
   const [loadingNearby, setLoadingNearby] = useState(false);
+  const [expandedStopId, setExpandedStopId] = useState(null);
+  const hoverTimerRef = useRef(null);
+
+  const clearHoverTimer = useCallback(() => {
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearHoverTimer, [clearHoverTimer]);
+
+  // Dwell >= 420ms before expanding so quick cursor sweeps across the list stay calm.
+  const startHoverExpand = useCallback((stopId) => {
+    if (isMobile) return;
+    clearHoverTimer();
+    hoverTimerRef.current = setTimeout(() => {
+      setExpandedStopId(stopId);
+      hoverTimerRef.current = null;
+    }, 420);
+  }, [clearHoverTimer, isMobile]);
+
+  const endHoverExpand = useCallback((stopId) => {
+    if (isMobile) return;
+    clearHoverTimer();
+    setExpandedStopId((prev) => (prev === stopId ? null : prev));
+  }, [clearHoverTimer, isMobile]);
+
+  const toggleThumbExpand = useCallback((stopId) => {
+    if (!isMobile) return;
+    clearHoverTimer();
+    setExpandedStopId((prev) => (prev === stopId ? null : stopId));
+  }, [clearHoverTimer, isMobile]);
 
   // Clear sidebar state on trip change
   React.useEffect(() => {
@@ -1125,6 +1168,10 @@ function PlannerContent({ onOpenMap }) {
     const isStart = kind === 'start';
     const isEnd = kind === 'end';
     const isReal = kind === 'stop';
+    const isExpanded = expandedStopId === stop.id;
+    const baseThumb = nested ? 40 : 48;
+    const thumbWidth = isExpanded ? (nested ? 148 : 168) : baseThumb;
+    const thumbHeight = isExpanded ? (nested ? 102 : 114) : baseThumb;
     const letter = isStart ? '🏠' : isEnd ? '🏁' : stopLetter(index);
     const nodeBg = isStart ? 'linear-gradient(135deg,#10B981,#059669)' : isEnd ? 'linear-gradient(135deg,#EF4444,#B91C1C)' : 'linear-gradient(135deg,#1E3A8A,#1E3A8A)';
     const node = nested ? 26 : 32;
@@ -1139,13 +1186,23 @@ function PlannerContent({ onOpenMap }) {
           {!isLast && <div style={{ width:2, flex:1, minHeight: nested ? 16 : 40, background:'#e2e8f0', margin:'6px 0' }}/>}
         </div>
 
-        <div className="planner-stop-card" style={{ flex: 1, minWidth: 0, padding: nested ? (isMobile ? '10px 12px' : '12px 16px') : (isMobile ? '14px 16px' : '16px 20px'), marginBottom: nested ? 8 : 0, background: 'rgba(255,255,255,0.86)', backdropFilter: 'blur(18px) saturate(180%)', WebkitBackdropFilter: 'blur(18px) saturate(180%)' }}>
-          <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', flexWrap: isMobile ? 'wrap' : 'nowrap', gap: isMobile ? 8 : 0 }}>
+        <div
+          className={`planner-stop-card${isExpanded ? ' is-expanded' : ''}`}
+          onMouseEnter={() => startHoverExpand(stop.id)}
+          onMouseLeave={() => endHoverExpand(stop.id)}
+          style={{ flex: 1, minWidth: 0, padding: nested ? (isMobile ? '10px 12px' : '12px 16px') : (isMobile ? '14px 16px' : '16px 20px'), marginBottom: nested ? 8 : 0, background: 'rgba(255,255,255,0.86)', backdropFilter: 'blur(18px) saturate(180%)', WebkitBackdropFilter: 'blur(18px) saturate(180%)' }}
+        >
+          <div style={{ display:'flex', alignItems: isExpanded ? 'flex-start' : 'center', justifyContent:'space-between', flexWrap: isMobile ? 'wrap' : 'nowrap', gap: isMobile ? 8 : 12 }}>
             {/* On phones the name keeps ~200px; the minutes box wraps below
                 it instead of squeezing the name to a letter per line. */}
-            <div style={{ display:'flex', alignItems:'center', gap:12, flex: isMobile ? '1 1 200px' : 1, minWidth:0 }}>
-              <PlaceThumb place={stop} size={nested ? 40 : 48} radius={8} />
-              <div style={{ minWidth:0 }}>
+            <div style={{ display:'flex', alignItems: isExpanded ? 'flex-start' : 'center', gap: isExpanded ? 14 : 12, flex: isMobile ? '1 1 200px' : 1, minWidth:0, flexWrap: isMobile && isExpanded ? 'wrap' : 'nowrap', transition: 'gap 0.36s cubic-bezier(0.22, 1, 0.36, 1)' }}>
+              <div
+                onClick={isMobile ? () => toggleThumbExpand(stop.id) : undefined}
+                style={{ flexShrink: 0, cursor: isMobile ? 'pointer' : 'default' }}
+              >
+                <PlaceThumb place={stop} size={baseThumb} width={thumbWidth} height={thumbHeight} radius={isExpanded ? 12 : 8} className="planner-stop-thumb" />
+              </div>
+              <div style={{ minWidth:0, flex:1 }}>
                 <div style={{ fontSize: nested ? 14 : 15, fontWeight:700, color:'#0f172a', display:'flex', alignItems:'center', gap:8, flexWrap:'wrap' }}>
                   {stop.name}
                   {isReal && visitNumber(stop) > 1 && <span style={{ fontSize:10, color:'#92400e', fontWeight:600, background:'#fef3c7', padding:'1px 6px', borderRadius:4 }}>{ordinal(visitNumber(stop))} visit</span>}
@@ -1155,6 +1212,24 @@ function PlannerContent({ onOpenMap }) {
                   {isEnd && <span style={{ fontSize:10, color:'#b91c1c', fontWeight:600, background:'#fee2e2', padding:'1px 6px', borderRadius:4 }}>End</span>}
                 </div>
                 <StopDescription text={stop.description} />
+                {stop.name && (
+                  <div className={`planner-stop-extras${isExpanded ? ' is-open' : ''}`} aria-hidden={!isExpanded}>
+                    <div className="planner-stop-extras-inner">
+                      <a
+                        href={stopGoogleSearchUrl(stop)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="planner-gsearch-link"
+                        tabIndex={isExpanded ? 0 : -1}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <Search size={12} aria-hidden="true" />
+                        <span>Search on Google</span>
+                        <ExternalLink size={11} aria-hidden="true" />
+                      </a>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
             {isReal && !isGuest && (
