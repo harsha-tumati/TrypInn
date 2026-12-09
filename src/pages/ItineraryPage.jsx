@@ -3,8 +3,7 @@ import { Fragment, useState, useEffect, useLayoutEffect, useMemo, useRef } from 
 import { useTrip } from '../context/TripContext';
 import { getOptimizedRoute, computeLegDurations } from '../services/routeService';
 import { hasCoords } from '../utils/geo';
-import { getSuggestions, getPlaceVisitDurations } from '../config/openai';
-import { enrichPlacesWithGoogle } from '../services/placesService';
+import { getPlaceVisitDurations } from '../config/openai';
 import { addPlaces, updatePlaceOrder, updatePlaceDuration, updateRouteConfig, updateTrip } from '../services/firestoreService';
 import { useGuestMode } from '../context/GuestModeContext';
 import LocationAutocomplete from '../components/LocationAutocomplete';
@@ -22,7 +21,8 @@ import TimePicker from '../components/TimePicker';
 import { formatBestTime, isWithinBestTime } from '../utils/bestTime';
 import usePageSeo from '../hooks/usePageSeo';
 import { isAmong } from '../utils/placeMatch';
-import { routeLegs, routeStopsFor, prefetchRouteLegs } from '../utils/routeStopsPrefetch';
+import { routeLegs, routeStopsFor, moreRouteStopsFor, prefetchRouteLegs } from '../utils/routeStopsPrefetch';
+import { prefetchRegion } from '../utils/regionPrefetch';
 
 // ── Keeping the schedule steady ─────────────────────────────────────────────
 // Leaving this tab unmounts the page. Without help it came back blank and
@@ -170,9 +170,6 @@ function ItineraryContent({ onOpenMap }) {
     const isGuest = useGuestMode();
     const navigate = useNavigate();
     const { tripId } = useParams();
-    const [loadingAI, setLoadingAI] = useState(false);
-    const [aiSuggestions, setAiSuggestions] = useState(() => sessionState.get(tripId)?.aiSuggestions || []);
-    const [aiRefresh, setAiRefresh] = useState(0);
     // Where this page starts: as it was left this session, else as saved on
     // the trip, else defaults (the trip itself may still be loading).
     const [initial] = useState(() => {
@@ -190,7 +187,7 @@ function ItineraryContent({ onOpenMap }) {
     });
     const [activeView, setActiveView] = useState(initial.activeView); // 'full' | 0 | 1 | 2 ...
     const isMobile = useIsMobile();
-    // Below 1024px the AI sidebar folds into a bar under the timeline instead
+    // Below 1024px the right sidebar folds into a bar under the timeline instead
     // of taking a third of a tablet's width. (isMobile still drives the
     // phone-sized spacing and type.)
     const isNarrow = useIsMobile(1024);
@@ -281,13 +278,19 @@ function ItineraryContent({ onOpenMap }) {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [canSave, scheduleJson, currentRemoteJson, tripId]);
 
-    const [sidebarTab, setSidebarTab] = useState(initial.sidebarTab || 'ai'); // 'ai' | 'onway' | 'nearby'
+    const [sidebarTab, setSidebarTab] = useState(initial.sidebarTab === 'nearby' ? 'nearby' : 'onway'); // 'onway' | 'nearby'
     const [sidebarMinimized, setSidebarMinimized] = useState(true);
     const [nearbyQuery, setNearbyQuery] = useState(initial.nearbyQuery || '');
     const [nearbyResults, setNearbyResults] = useState(initial.nearbyResults || []);
     const [loadingNearby, setLoadingNearby] = useState(false);
+    const [nearbySearched, setNearbySearched] = useState(Boolean(initial.nearbyResults?.length));
     const [onWayResults, setOnWayResults] = useState(initial.onWayResults || []);
+    const [onWayExcluded, setOnWayExcluded] = useState(initial.onWayExcluded || []);
     const [loadingOnWay, setLoadingOnWay] = useState(false);
+    const [loadingMoreOnWay, setLoadingMoreOnWay] = useState(false);
+    const [onWayError, setOnWayError] = useState(false);
+    const [onWayNoMore, setOnWayNoMore] = useState(false);
+    const [addingKeys, setAddingKeys] = useState(() => new Set());
     const [editingBreak, setEditingBreak] = useState(null); // { isNew, id, transitIdx, type, duration, afterDriveMinutes, maxTransitMinutes }
 
     // Remember the page for this session, so a tab switch restores it as is.
@@ -296,11 +299,11 @@ function ItineraryContent({ onOpenMap }) {
             dayStartTime, placeDurations, userOverrides, aiDaysMeta, aiDurations, cancelledBreaks, deletedBreaks,
             manualBreaks, forcedDayBreaks, forcedDayMerges, removedNightStays, timeEdits, openLegs, activeView,
             remoteJson, lastWrittenJson,
-            aiSuggestions, sidebarTab, nearbyQuery, nearbyResults, onWayResults,
+            sidebarTab, nearbyQuery, nearbyResults, onWayResults, onWayExcluded,
         });
     }, [tripId, dayStartTime, placeDurations, userOverrides, aiDaysMeta, aiDurations, cancelledBreaks, deletedBreaks,
         manualBreaks, forcedDayBreaks, forcedDayMerges, removedNightStays, timeEdits, openLegs, activeView, remoteJson, lastWrittenJson,
-        aiSuggestions, sidebarTab, nearbyQuery, nearbyResults, onWayResults]);
+        sidebarTab, nearbyQuery, nearbyResults, onWayResults, onWayExcluded]);
 
     // Sort places by saved order. Memoised so its identity is stable across
     // renders — effects can depend on it directly without signature hacks.
@@ -362,115 +365,186 @@ function ItineraryContent({ onOpenMap }) {
     // The trip the sidebar's results belong to. Restored results already
     // belong to this trip, so coming back to the tab doesn't wipe them.
     const sidebarTripRef = useRef(sessionState.has(tripId) ? tripId : null);
+    const onWayResultsRef = useRef(onWayResults);
+    const onWayExcludedRef = useRef(onWayExcluded);
+    const autoLoadedKeyRef = useRef(sessionState.has(tripId) && initial.onWayResults?.length ? `${tripId}:restored` : null);
+
     useEffect(() => {
+        onWayResultsRef.current = onWayResults;
+    }, [onWayResults]);
+    useEffect(() => {
+        onWayExcludedRef.current = onWayExcluded;
+    }, [onWayExcluded]);
+
+    useEffect(() => {
+        if (!selectedTrip?.id) return;
         // Clear suggestions left over from a different trip
-        if (sidebarTripRef.current !== selectedTrip?.id) {
-            setAiSuggestions([]);
+        if (sidebarTripRef.current && sidebarTripRef.current !== selectedTrip.id) {
+            onWayResultsRef.current = [];
+            onWayExcludedRef.current = [];
+            autoLoadedKeyRef.current = null;
             setOnWayResults([]);
+            setOnWayExcluded([]);
+            setOnWayError(false);
+            setOnWayNoMore(false);
+            setLoadingOnWay(false);
+            setLoadingMoreOnWay(false);
             setNearbyResults([]);
             setNearbyQuery('');
+            setNearbySearched(false);
         }
-        sidebarTripRef.current = selectedTrip?.id;
-
-        // Fetch AI suggestions for sidebar — cached by trip ID in localStorage
-        let isMounted = true;
-        async function fetchAI() {
-            if (!selectedTrip?.id) return;
-
-            // Check localStorage cache first
-            const cacheKey = `ai_suggestions_v2_${selectedTrip.id}`;
-            const cached = aiRefresh ? null : localStorage.getItem(cacheKey);
-            if (cached) {
-                try {
-                    const parsed = JSON.parse(cached);
-                    if (parsed?.length > 0) {
-                        if (isMounted) setAiSuggestions(parsed);
-                        return;
-                    }
-                } catch { /* invalid cache, re-fetch */ }
-            }
-
-            setLoadingAI(true);
-            try {
-                const promptContext = orderedPlaces.length > 0
-                    ? `Route passing through: ${orderedPlaces.slice(0, 3).map(p => p.name).join(' -> ')}`
-                    : selectedTrip?.destination || 'popular tourist places';
-                const planned = orderedPlaces.filter(p => !p.isStartingPoint && !p.isEndingPoint);
-                // "More ideas" also skips what was just suggested.
-                const skip = [...planned, ...(aiRefresh ? aiSuggestions : [])].map(p => p.name);
-                const suggestions = await getSuggestions(promptContext, skip);
-                // A few spare: the AI may still name stops already in the trip
-                // (they're filtered out when shown), and more get added later.
-                const allPlaces = [
-                    ...(suggestions.places || []).map((p) => ({ ...p, category: 'historical' })),
-                    ...(suggestions.hidden_gems || []).map((p) => ({ ...p, category: 'hidden gem' })),
-                    ...(suggestions.food_places || []).map((p) => ({ ...p, category: 'food' })),
-                ].filter(p => !isAmong(p, planned)).slice(0, 8);
-
-                // Enrich AI suggestions with Google images
-                const enriched = await enrichPlacesWithGoogle(allPlaces, selectedTrip?.destination || '');
-                if (isMounted) {
-                    setAiSuggestions(enriched);
-                    // Cache in localStorage
-                    try { localStorage.setItem(cacheKey, JSON.stringify(enriched)); } catch { /* quota or storage unavailable */ }
-                }
-            } catch (e) {
-                console.error("AI fetch failed:", e);
-            } finally {
-                if (isMounted) setLoadingAI(false);
-            }
-        }
-
-        if (selectedTrip) {
-            fetchAI();
-        }
-
-        return () => { isMounted = false; };
-        // Intentionally keyed on trip id only — AI suggestions are cached per
-        // trip; re-running on every orderedPlaces edit would waste API calls.
-        // "More ideas" (aiRefresh) asks again, skipping the cache.
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [selectedTrip?.id, aiRefresh]);
+        sidebarTripRef.current = selectedTrip.id;
+    }, [selectedTrip?.id]);
 
     // The trip's real drives (start → first stop, region → region, → end).
-    // Their must-visit stops start loading in the background as soon as the
-    // itinerary opens, so "Find stops on my route" answers at once.
+    // Their must-visit stops load immediately when the itinerary opens, and
+    // any newly added legs warm in the background.
     const routeLegsList = useMemo(
         () => routeLegs(orderedPlaces, selectedTrip?.startingPoint, selectedTrip?.endingPoint || selectedTrip?.startingPoint),
         [orderedPlaces, selectedTrip?.startingPoint, selectedTrip?.endingPoint],
     );
     const legsKey = routeLegsList.map(l => `${l.from.name}>${l.to.name}`).join('|');
+    const fallbackArea = useMemo(
+        () => orderedPlaces.find(p => p.group)?.group || selectedTrip?.destination || selectedTrip?.startingPoint?.name || orderedPlaces[0]?.name || '',
+        [orderedPlaces, selectedTrip?.destination, selectedTrip?.startingPoint?.name],
+    );
+    const placesLoaded = tripReady && (orderedPlaces.length > 0 || !(selectedTrip?.placeOrder?.length));
+
     useEffect(() => {
-        if (!routeLegsList.length) return;
+        if (isGuest || !routeLegsList.length) return;
         const t = setTimeout(() => { prefetchRouteLegs(routeLegsList); }, 1500);
         return () => clearTimeout(t);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [legsKey]);
+    }, [isGuest, legsKey]);
 
-    const findStopsOnRoute = async () => {
-        if (!routeLegsList.length) return;
-        setLoadingOnWay(true);
-        try {
-            const perLeg = await Promise.allSettled(routeLegsList.map(l => routeStopsFor(l.from, l.to)));
-            const results = [];
-            perLeg.forEach((r, i) => {
-                if (r.status !== 'fulfilled') return;
-                const { from, to } = routeLegsList[i];
-                r.value.forEach(s => results.push({ ...s, between: `${from.name} → ${to.name}` }));
-            });
-            setOnWayResults(results);
-        } catch (e) { console.error(e); } finally { setLoadingOnWay(false); }
+    const appendUniqueOnWay = (incoming, askedNames = []) => {
+        const prev = onWayResultsRef.current;
+        const added = [];
+        for (const item of incoming) {
+            if (!isAmong(item, prev) && !isAmong(item, added)) added.push(item);
+        }
+        const nextResults = added.length ? [...prev, ...added] : prev;
+        if (added.length) {
+            onWayResultsRef.current = nextResults;
+            setOnWayResults(nextResults);
+        }
+        const extraExcluded = [...askedNames, ...incoming.map(p => p.name)].filter(Boolean);
+        if (extraExcluded.length) {
+            const merged = [...new Set([...onWayExcludedRef.current, ...extraExcluded])];
+            onWayExcludedRef.current = merged;
+            setOnWayExcluded(merged);
+        }
+        return added.filter(item => !isAmong(item, orderedPlaces)).length;
     };
+
+    const buildExcludeNames = () => {
+        const seen = new Set();
+        const names = [];
+        for (const raw of [
+            ...orderedPlaces.map(p => p.name),
+            ...onWayResultsRef.current.map(p => p.name),
+            ...onWayExcludedRef.current,
+        ]) {
+            const name = (raw || '').trim();
+            const key = name.toLowerCase();
+            if (!name || seen.has(key)) continue;
+            seen.add(key);
+            names.push(name);
+        }
+        return names;
+    };
+
+    const loadMustVisits = async ({ initialLoad = false, tripIdAtStart = selectedTrip?.id } = {}) => {
+        if (!tripIdAtStart) return;
+        if (!routeLegsList.length && !fallbackArea) return;
+        if (initialLoad) setLoadingOnWay(true);
+        else setLoadingMoreOnWay(true);
+        setOnWayError(false);
+        setOnWayNoMore(false);
+        try {
+            if (routeLegsList.length > 0) {
+                const excludeNames = initialLoad ? [] : buildExcludeNames();
+                const perLeg = await Promise.allSettled(
+                    routeLegsList.map(l => (initialLoad ? routeStopsFor(l.from, l.to) : moreRouteStopsFor(l.from, l.to, excludeNames))),
+                );
+                if (sidebarTripRef.current && sidebarTripRef.current !== tripIdAtStart) return;
+                const incoming = [];
+                const askedNames = [];
+                let anyFulfilled = false;
+                perLeg.forEach((res, i) => {
+                    if (res.status !== 'fulfilled') return;
+                    anyFulfilled = true;
+                    const { from, to } = routeLegsList[i];
+                    const list = initialLoad ? res.value : (res.value?.places || []);
+                    list.forEach(s => incoming.push({ ...s, between: `${from.name} → ${to.name}` }));
+                    if (initialLoad) {
+                        list.forEach(s => s?.name && askedNames.push(s.name));
+                    } else if (res.value?.askedNames?.length) {
+                        askedNames.push(...res.value.askedNames);
+                    }
+                });
+                if (!anyFulfilled) {
+                    setOnWayError(true);
+                    return;
+                }
+                const newCount = appendUniqueOnWay(incoming, askedNames);
+                if (!initialLoad && newCount === 0) setOnWayNoMore(true);
+            } else if (fallbackArea) {
+                if (initialLoad) {
+                    const list = await prefetchRegion(fallbackArea);
+                    if (sidebarTripRef.current && sidebarTripRef.current !== tripIdAtStart) return;
+                    appendUniqueOnWay(list, list.map(p => p.name));
+                } else {
+                    const excludeNames = buildExcludeNames();
+                    const [{ getRegionPlaces }, { enrichPlacesWithGoogle }] = await Promise.all([
+                        import('../config/openai'),
+                        import('../services/placesService'),
+                    ]);
+                    const r = await getRegionPlaces(fallbackArea, excludeNames);
+                    const aiPlaces = r?.places || [];
+                    const anchor = orderedPlaces[0] || selectedTrip?.startingPoint;
+                    const near = hasCoords(anchor) ? { lat: anchor.lat, lng: anchor.lng, km: 40 } : null;
+                    const enriched = aiPlaces.length
+                        ? await enrichPlacesWithGoogle(aiPlaces, fallbackArea, { near }).catch(() => aiPlaces)
+                        : [];
+                    if (sidebarTripRef.current && sidebarTripRef.current !== tripIdAtStart) return;
+                    const newCount = appendUniqueOnWay(enriched, aiPlaces.map(p => p.name));
+                    if (newCount === 0) setOnWayNoMore(true);
+                }
+            }
+        } catch (e) {
+            console.error('Failed to load must-visit stops:', e);
+            setOnWayError(true);
+        } finally {
+            if (initialLoad) setLoadingOnWay(false);
+            else setLoadingMoreOnWay(false);
+        }
+    };
+
+    useEffect(() => {
+        if (isGuest || !tripReady || !selectedTrip?.id || !placesLoaded) return;
+        if (onWayResultsRef.current.length > 0) return;
+        const loadKey = `${selectedTrip.id}:${legsKey}:${fallbackArea}`;
+        if (autoLoadedKeyRef.current === loadKey) return;
+
+        const delay = orderedPlaces.length === 0 && routeLegsList.length === 0 ? 350 : 0;
+        let cancelled = false;
+        const timer = setTimeout(() => {
+            if (cancelled) return;
+            autoLoadedKeyRef.current = loadKey;
+            loadMustVisits({ initialLoad: true, tripIdAtStart: selectedTrip.id });
+        }, delay);
+        return () => {
+            cancelled = true;
+            clearTimeout(timer);
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isGuest, tripReady, selectedTrip?.id, placesLoaded, legsKey, fallbackArea]);
+
     // Stops already in the trip don't show up again, and a place on two
     // drives (out and back) is listed once.
     const shownOnWay = useMemo(() => onWayResults.filter((r, i) =>
         !isAmong(r, orderedPlaces) && !isAmong(r, onWayResults.slice(0, i))), [onWayResults, orderedPlaces]);
-
-    // Suggestions minus anything that's in the trip by now.
-    const shownSuggestions = useMemo(
-        () => aiSuggestions.filter(s => !isAmong(s, orderedPlaces)).slice(0, 4),
-        [aiSuggestions, orderedPlaces],
-    );
 
     // Fetch AI-suggested visit durations whenever the place list changes
     useEffect(() => {
@@ -531,9 +605,14 @@ function ItineraryContent({ onOpenMap }) {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [orderedPlaces]);
 
+    const placeKeyOf = (p) => p.googlePlaceId || p.placeId || (p.name || '').trim().toLowerCase();
+
     // Add a sidebar suggestion directly to the trip's Firestore place list
     const addToItinerary = async (place) => {
         if (!tripId) return;
+        const key = placeKeyOf(place);
+        if (addingKeys.has(key)) return;
+        setAddingKeys(prev => new Set(prev).add(key));
         try {
             const toSave = [{
                 name: place.name,
@@ -543,11 +622,22 @@ function ItineraryContent({ onOpenMap }) {
                 lng: place.lng || null,
                 imageUrl: place.imageUrl || null,
                 estimatedMinutes: place.estimatedMinutes || 60,
+                ...(place.googlePlaceId || place.placeId ? { googlePlaceId: place.googlePlaceId || place.placeId } : {}),
+                ...(place.bestTime ? { bestTime: place.bestTime, bestTimeReason: place.bestTimeReason || null } : {}),
             }];
             const ids = await addPlaces(tripId, toSave);
-            const newOrder = [...(selectedTrip?.placeOrder || orderedPlaces.map(p => p.id)), ...ids];
+            const currentOrder = selectedTrip?.placeOrder || orderedPlaces.map(p => p.id);
+            const newOrder = [...currentOrder, ...ids.filter(id => !currentOrder.includes(id))];
             await updatePlaceOrder(tripId, newOrder);
-        } catch (e) { console.error('Failed to add place to itinerary', e); }
+        } catch (e) {
+            console.error('Failed to add place to itinerary', e);
+        } finally {
+            setAddingKeys(prev => {
+                const next = new Set(prev);
+                next.delete(key);
+                return next;
+            });
+        }
     };
 
     // ── Reordering: drag a stop by its handle, or nudge it with ▲ / ▼ ────────
@@ -700,6 +790,29 @@ function ItineraryContent({ onOpenMap }) {
     // reason — reuses it instead of fetching and redrawing the schedule.
     const routeSig = routeSignature(places, selectedTrip);
     const itineraryRoute = (routeState?.sig === routeSig ? routeState.result : routeCache.get(routeSig)) || routeState?.result || null;
+
+    const runRouteSearch = async (rawQuery) => {
+        const query = (rawQuery || '').trim();
+        if (!query) return;
+        const points = [
+            ...(hasCoords(selectedTrip?.startingPoint) ? [selectedTrip.startingPoint] : []),
+            ...orderedPlaces.filter(hasCoords),
+            ...(hasCoords(selectedTrip?.endingPoint) ? [selectedTrip.endingPoint] : []),
+        ];
+        if (!points.length) return;
+        setLoadingNearby(true);
+        setNearbySearched(true);
+        try {
+            const path = itineraryRoute?.routes?.[0]?.overview_path?.map(pt => ({ lat: pt.lat(), lng: pt.lng() })) || null;
+            const { searchAlongRoute } = await import('../services/placesService');
+            const r = await searchAlongRoute({ points, path, query });
+            setNearbyResults(r);
+        } catch (e) {
+            console.error(e);
+        } finally {
+            setLoadingNearby(false);
+        }
+    };
     useEffect(() => {
         let isMounted = true;
         const sig = routeSig;
@@ -974,7 +1087,7 @@ function ItineraryContent({ onOpenMap }) {
                         eventArrival.setMinutes(eventArrival.getMinutes() + totalBreakTime);
                     }
 
-                    if (brk.type === 'night_stay' && !isCancelled && placeDurations[brk.id] === undefined) {
+                    if (brk.type === 'night_stay' && !isCancelled && !brk.isManual && placeDurations[brk.id] === undefined) {
                         const nextMorning = new Date(eventArrival);
                         if (nextMorning.getHours() < 8) {
                             nextMorning.setHours(8, 0, 0, 0);
@@ -1017,6 +1130,7 @@ function ItineraryContent({ onOpenMap }) {
 
             return {
                 place,
+                transitIdx: idx,
                 arrivalTime,
                 estimatedArrival,
                 visitTimeEdited: !!visitAt,
@@ -1070,28 +1184,39 @@ function ItineraryContent({ onOpenMap }) {
     };
 
     const addManualBreak = (transitIdx, type) => {
+        if (transitIdx == null || transitIdx < 0) return;
         setEditingBreak({
             isNew: true,
             id: null,
             transitIdx,
             type,
             name: type === 'night_stay' ? 'Night Stay' : type === 'meal' ? 'Meal Break' : 'Rest Stop',
-            duration: type === 'night_stay' ? 480 : type === 'meal' ? 60 : 15,
-            afterDriveMinutes: 0,
+            duration: String(type === 'night_stay' ? 480 : type === 'meal' ? 60 : 15),
+            afterDriveMinutes: '0',
         });
     };
 
     const handleSaveBreak = () => {
         if (!editingBreak) return;
         const { id, isNew, transitIdx, type, name, duration, afterDriveMinutes } = editingBreak;
+        if (transitIdx == null || transitIdx < 0) {
+            setEditingBreak(null);
+            return;
+        }
+        const defaultDuration = type === 'night_stay' ? 480 : type === 'meal' ? 60 : 15;
+        const parsedDuration = parseInt(String(duration), 10);
+        const safeDuration = Number.isFinite(parsedDuration) && parsedDuration > 0 ? parsedDuration : defaultDuration;
+        const parsedAfter = parseInt(String(afterDriveMinutes), 10);
+        const safeAfter = Number.isFinite(parsedAfter) && parsedAfter >= 0 ? parsedAfter : 0;
+        const safeName = (name || '').trim() || (type === 'night_stay' ? 'Night Stay' : type === 'meal' ? 'Meal Break' : 'Rest Stop');
 
         if (isNew) {
             const newBreak = {
                 id: `manual-${transitIdx}-${Date.now()}`,
-                name,
+                name: safeName,
                 type,
-                defaultDuration: duration,
-                afterDriveMinutes,
+                defaultDuration: safeDuration,
+                afterDriveMinutes: safeAfter,
                 isManual: true
             };
             setManualBreaks(prev => ({
@@ -1102,20 +1227,20 @@ function ItineraryContent({ onOpenMap }) {
             if (id.startsWith('manual-')) {
                 setManualBreaks(prev => ({
                     ...prev,
-                    [transitIdx]: (prev[transitIdx] || []).map(b => b.id === id ? { ...b, type, name, defaultDuration: duration, afterDriveMinutes } : b)
+                    [transitIdx]: (prev[transitIdx] || []).map(b => b.id === id ? { ...b, type, name: safeName, defaultDuration: safeDuration, afterDriveMinutes: safeAfter } : b)
                 }));
                 setPlaceDurations(prev => {
-                    if (prev[id] !== undefined) return { ...prev, [id]: duration };
+                    if (prev[id] !== undefined) return { ...prev, [id]: safeDuration };
                     return prev;
                 });
             } else {
                 setDeletedBreaks(prev => ({ ...prev, [id]: true }));
                 const newBreak = {
                     id: `manual-${transitIdx}-${Date.now()}`,
-                    name,
+                    name: safeName,
                     type,
-                    defaultDuration: duration,
-                    afterDriveMinutes,
+                    defaultDuration: safeDuration,
+                    afterDriveMinutes: safeAfter,
                     isManual: true
                 };
                 setManualBreaks(prev => ({
@@ -1306,24 +1431,32 @@ function ItineraryContent({ onOpenMap }) {
                         </div>
                         <div style={{ marginLeft: 16, display: 'flex', alignItems: 'center', gap: 12, background: 'rgba(255,255,255,0.8)', padding: isMobile ? '10px 16px' : '12px 24px', borderRadius: 12, border: '1px solid rgba(255,255,255,0.5)', boxShadow: '0 8px 32px rgba(15,23,42,0.08), inset 0 1px 0 rgba(255,255,255,0.6)', flex: 1, backdropFilter: 'blur(16px)', WebkitBackdropFilter: 'blur(16px)' }}>
                             <span style={{ fontSize: isMobile ? 14 : 15, fontWeight: 700, color: '#0f172a' }}>Day Starts At:</span>
-                            <TimePicker
-                                value={dayStartTime}
-                                onChange={setDayStartTime}
-                                label="Day starts at"
-                                className="tp-daystart"
-                            />
+                            {isGuest ? (
+                                <span style={{ fontSize: isMobile ? 14 : 15, fontWeight: 700, color: '#0f172a' }}>
+                                    {atClock(new Date(), dayStartTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                </span>
+                            ) : (
+                                <TimePicker
+                                    value={dayStartTime}
+                                    onChange={setDayStartTime}
+                                    label="Day starts at"
+                                    className="tp-daystart"
+                                />
+                            )}
                         </div>
                     </div>
                     {/* Prompt to add places in Plan tab */}
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 18, padding: '12px 16px', background: 'rgba(91,92,246,0.06)', borderRadius: 14, border: '1px solid rgba(91,92,246,0.18)' }}>
-                        <MapPin size={16} color="var(--color-indigo)" aria-hidden="true" />
-                        <span style={{ fontSize: 13, color: 'var(--color-indigo-deep)', fontWeight: 600, flex: 1 }}>
-                            Want to add stops? Use the Plan tab.
-                        </span>
-                        <button type="button" onClick={() => navigate(`/trip/${tripId}`)} className="btn btn-accent btn-sm">
-                            Open Plan <ArrowRight size={12} aria-hidden="true" />
-                        </button>
-                    </div>
+                    {!isGuest && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 18, padding: '12px 16px', background: 'rgba(91,92,246,0.06)', borderRadius: 14, border: '1px solid rgba(91,92,246,0.18)' }}>
+                            <MapPin size={16} color="var(--color-indigo)" aria-hidden="true" />
+                            <span style={{ fontSize: 13, color: 'var(--color-indigo-deep)', fontWeight: 600, flex: 1 }}>
+                                Want to add stops? Use the Plan tab.
+                            </span>
+                            <button type="button" onClick={() => navigate(`/trip/${tripId}`)} className="btn btn-accent btn-sm">
+                                Open Plan <ArrowRight size={12} aria-hidden="true" />
+                            </button>
+                        </div>
+                    )}
 
                     {visibleTimeline.length === 0 ? (
                         <div className="glass-card-static" style={{ textAlign: 'center', padding: 56, border: '2px dashed rgba(91,92,246,0.25)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14 }}>
@@ -1341,7 +1474,7 @@ function ItineraryContent({ onOpenMap }) {
                                 isSpansMidnight,
                                 potentialPlaceMeal, placeMealBreakId, placeMealCancelled,
                                 transitEvents } = item;
-                            const idx = timeline.indexOf(item); // real global index for break IDs
+                            const idx = item.transitIdx; // real global index for break IDs
                             const isCarryOver = !!item.isCarryOver; // night-stay from prev day shown as starting point
                             const dayBoundaryDayIndex = item.dayBoundaryDayIndex !== undefined ? item.dayBoundaryDayIndex : -1;
 
@@ -1611,20 +1744,26 @@ function ItineraryContent({ onOpenMap }) {
                                                             <span style={{ color: '#f59e0b', fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}>
                                                                 🍽️ meal break
                                                             </span>
-                                                            <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginLeft: 4 }}>
-                                                                <input
-                                                                    type="number"
-                                                                    min="0"
-                                                                    value={potentialPlaceMeal}
-                                                                    onChange={(e) => handleDurationChange(placeMealBreakId, parseInt(e.target.value) || 0)}
-                                                                    style={{ width: isMobile ? 56 : 48, padding: isMobile ? '4px' : '2px', borderRadius: 6, border: '1px solid #94a3b8', fontSize: 16, fontWeight: 700, color: '#0f172a', textAlign: 'center', outline: 'none' }}
-                                                                />
-                                                                <span style={{ fontSize: 11, color: '#64748b', fontWeight: 500 }}>m</span>
-                                                            </div>
-                                                            <button type="button" onClick={() => toggleBreak(placeMealBreakId)} style={{ background: 'none', border: 'none', color: '#ef4444', fontSize: 11, cursor: 'pointer', padding: isMobile ? '4px 8px' : '2px 6px', borderRadius: 4, fontWeight: 600, minHeight:32 }}>Cancel</button>
+                                                            {isGuest ? (
+                                                                <span style={{ fontSize: 12, color: '#475569', fontWeight: 600 }}>{potentialPlaceMeal}m</span>
+                                                            ) : (
+                                                                <>
+                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginLeft: 4 }}>
+                                                                        <input
+                                                                            type="number"
+                                                                            min="0"
+                                                                            value={potentialPlaceMeal}
+                                                                            onChange={(e) => handleDurationChange(placeMealBreakId, parseInt(e.target.value) || 0)}
+                                                                            style={{ width: isMobile ? 56 : 48, padding: isMobile ? '4px' : '2px', borderRadius: 6, border: '1px solid #94a3b8', fontSize: 16, fontWeight: 700, color: '#0f172a', textAlign: 'center', outline: 'none' }}
+                                                                        />
+                                                                        <span style={{ fontSize: 11, color: '#64748b', fontWeight: 500 }}>m</span>
+                                                                    </div>
+                                                                    <button type="button" onClick={() => toggleBreak(placeMealBreakId)} style={{ background: 'none', border: 'none', color: '#ef4444', fontSize: 11, cursor: 'pointer', padding: isMobile ? '4px 8px' : '2px 6px', borderRadius: 4, fontWeight: 600, minHeight:32 }}>Cancel</button>
+                                                                </>
+                                                            )}
                                                         </div>
                                                     )}
-                                                    {potentialPlaceMeal > 0 && placeMealCancelled && (
+                                                    {potentialPlaceMeal > 0 && placeMealCancelled && !isGuest && (
                                                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 12, flexWrap: 'wrap' }}>
                                                             <span style={{ color: '#94a3b8' }}>•</span>
                                                             <span style={{ color: '#6b7280', fontSize: 12, textDecoration: 'line-through' }}>
@@ -1640,7 +1779,9 @@ function ItineraryContent({ onOpenMap }) {
                                                             <span style={{ color: '#172E6E', fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}>
                                                                 🌙 Night Stay
                                                             </span>
-                                                            <button type="button" onClick={() => setRemovedNightStays(prev => new Set([...prev, place.id]))} style={{ background: 'none', border: 'none', color: '#ef4444', fontSize: 11, cursor: 'pointer', padding: isMobile ? '4px 8px' : '2px 6px', borderRadius: 4, fontWeight: 600, minHeight: 32 }}>Cancel</button>
+                                                            {!isGuest && (
+                                                                <button type="button" onClick={() => setRemovedNightStays(prev => new Set([...prev, place.id]))} style={{ background: 'none', border: 'none', color: '#ef4444', fontSize: 11, cursor: 'pointer', padding: isMobile ? '4px 8px' : '2px 6px', borderRadius: 4, fontWeight: 600, minHeight: 32 }}>Cancel</button>
+                                                            )}
                                                         </div>
                                                     )}
                                                     {removedNightStays.has(place.id) && (
@@ -1716,24 +1857,26 @@ function ItineraryContent({ onOpenMap }) {
                                                                 readOnly={isGuest}
                                                                 onChange={(mins) => setTimeEdit('drives', item.legId, mins)}
                                                             />
-                                                            <button
-                                                                type="button"
-                                                                className={`itin-breaks-toggle${open ? ' is-open' : ''}`}
-                                                                onClick={() => toggleLeg(legKey)}
-                                                                aria-expanded={open}
-                                                                aria-label={`${summary}${skipped ? `, ${skipped} skipped` : ''} — ${open ? 'hide' : 'show and edit'} breaks`}
-                                                            >
-                                                                <span aria-hidden="true">{activeTeas.length ? '☕' : '＋'}</span>
-                                                                {summary}
-                                                                {skipped > 0 && <span className="itin-breaks-skipped">· {skipped} skipped</span>}
-                                                                <ChevronDown size={14} className="itin-breaks-chevron" aria-hidden="true" />
-                                                            </button>
+                                                            {(!isGuest || activeTeas.length > 0) && (
+                                                                <button
+                                                                    type="button"
+                                                                    className={`itin-breaks-toggle${open ? ' is-open' : ''}`}
+                                                                    onClick={() => toggleLeg(legKey)}
+                                                                    aria-expanded={open}
+                                                                    aria-label={`${summary}${skipped ? `, ${skipped} skipped` : ''} — ${open ? 'hide' : 'show'} breaks`}
+                                                                >
+                                                                    <span aria-hidden="true">{activeTeas.length ? '☕' : '＋'}</span>
+                                                                    {summary}
+                                                                    {!isGuest && skipped > 0 && <span className="itin-breaks-skipped">· {skipped} skipped</span>}
+                                                                    <ChevronDown size={14} className="itin-breaks-chevron" aria-hidden="true" />
+                                                                </button>
+                                                            )}
                                                         </div>
                                                     )}
 
-                                                    {transitDistance !== 'Unroutable' && (open || shown.length > 0) && (
+                                                    {transitDistance !== 'Unroutable' && ((open && !isGuest) || shown.some(e => !isGuest || !e.isCancelled)) && (
                                                         <div className="itin-breaks">
-                                                            {shown.map(event => (
+                                                            {shown.filter(e => !isGuest || !e.isCancelled).map(event => (
                                                                 <div key={event.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 22, marginTop: 4, flexWrap: 'wrap' }}>
                                                                     {!event.isCancelled ? (
                                                                         <>
@@ -1762,18 +1905,26 @@ function ItineraryContent({ onOpenMap }) {
                                                                                     {event.arrivalTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                                                                                 </span>
                                                                             )}
-                                                                            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                                                                                <input
-                                                                                    type="number"
-                                                                                    min="0"
-                                                                                    value={event.duration}
-                                                                                    onChange={(e) => handleDurationChange(event.id, parseInt(e.target.value) || 0)}
-                                                                                    style={{ width: isMobile ? 56 : 48, padding: isMobile ? '3px 4px' : '1px 2px', borderRadius: 4, border: '1px solid #94a3b8', fontSize: 16, fontWeight: 700, color: '#0f172a', textAlign: 'center', outline: 'none' }}
-                                                                                />
-                                                                                <span style={{ fontSize: 11, color: '#64748b' }}>m {event.name.toLowerCase()}</span>
-                                                                            </div>
-                                                                            <button type="button" onClick={() => toggleBreak(event.id)} style={{ background: 'none', border: 'none', color: '#f97316', fontSize: 10, cursor: 'pointer', padding: isMobile ? '4px 8px' : '1px 4px', fontWeight: 600, minHeight:28 }}>Skip</button>
-                                                                            <button type="button" onClick={() => deleteBreak(event.id)} style={{ background: 'none', border: 'none', color: '#ef4444', fontSize: 10, cursor: 'pointer', padding: isMobile ? '4px 8px' : '1px 4px', fontWeight: 600, minHeight:28 }}>✕</button>
+                                                                            {isGuest ? (
+                                                                                <span style={{ fontSize: 11, color: '#64748b' }}>
+                                                                                    {event.duration}m {event.name.toLowerCase()}
+                                                                                </span>
+                                                                            ) : (
+                                                                                <>
+                                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                                                                                        <input
+                                                                                            type="number"
+                                                                                            min="0"
+                                                                                            value={event.duration}
+                                                                                            onChange={(e) => handleDurationChange(event.id, parseInt(e.target.value) || 0)}
+                                                                                            style={{ width: isMobile ? 56 : 48, padding: isMobile ? '3px 4px' : '1px 2px', borderRadius: 4, border: '1px solid #94a3b8', fontSize: 16, fontWeight: 700, color: '#0f172a', textAlign: 'center', outline: 'none' }}
+                                                                                        />
+                                                                                        <span style={{ fontSize: 11, color: '#64748b' }}>m {event.name.toLowerCase()}</span>
+                                                                                    </div>
+                                                                                    <button type="button" onClick={() => toggleBreak(event.id)} style={{ background: 'none', border: 'none', color: '#f97316', fontSize: 10, cursor: 'pointer', padding: isMobile ? '4px 8px' : '1px 4px', fontWeight: 600, minHeight:28 }}>Skip</button>
+                                                                                    <button type="button" onClick={() => deleteBreak(event.id)} style={{ background: 'none', border: 'none', color: '#ef4444', fontSize: 10, cursor: 'pointer', padding: isMobile ? '4px 8px' : '1px 4px', fontWeight: 600, minHeight:28 }}>✕</button>
+                                                                                </>
+                                                                            )}
                                                                         </>
                                                                     ) : (
                                                                         <>
@@ -1787,7 +1938,7 @@ function ItineraryContent({ onOpenMap }) {
                                                                 </div>
                                                             ))}
 
-                                                            {open && (
+                                                            {open && !isGuest && (
                                                             <div style={{ display: 'flex', gap: 8, marginLeft: 22, marginTop: 8, marginBottom: 8, flexWrap: 'wrap' }}>
                                                         <button type="button"
                                                             onClick={() => addManualBreak(idx, 'meal')}
@@ -1839,8 +1990,8 @@ function ItineraryContent({ onOpenMap }) {
                 </div>
             </div>
 
-            {/* Right Sidebar - Tabbed: AI Suggestions / On the Way / Nearby */}
-            {isNarrow && sidebarMinimized ? (
+            {/* Right Sidebar - Tabbed: Must Visits / Search along route (hidden for guests) */}
+            {!isGuest && (isNarrow && sidebarMinimized ? (
                 /* Mobile Minimized Handle */
                 <button type="button"
                     onClick={() => setSidebarMinimized(false)}
@@ -1852,21 +2003,18 @@ function ItineraryContent({ onOpenMap }) {
                     }}
                 >
                     <ChevronUp size={16} />
-                    <span>{
-                        sidebarTab === 'ai' ? '✨ AI Suggestions' :
-                        sidebarTab === 'onway' ? '🛣️ On the Way' : '🔍 Nearby'
-                    }</span>
+                    <span>{sidebarTab === 'onway' ? '🛣️ Must Visits' : '🔍 Search along route'}</span>
                 </button>
             ) : (
             <div style={{ width: isNarrow ? '100%' : 320, background: 'rgba(255,255,255,0.72)', backdropFilter: 'blur(20px) saturate(180%)', WebkitBackdropFilter: 'blur(20px) saturate(180%)', borderLeft: isNarrow ? 'none' : '1px solid rgba(255,255,255,0.5)', borderTop: isNarrow ? '1px solid rgba(255,255,255,0.5)' : 'none', padding: isNarrow ? '16px 0' : '24px 0', overflowY: 'auto', display: 'flex', flexDirection: 'column', boxShadow: '-8px 0 32px rgba(15,23,42,0.08)', flexShrink: 0 }}>
                 {/* Sidebar Tabs */}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '0 16px', marginBottom: 20, overflowX: 'auto', scrollbarWidth: 'none', msOverflowStyle: 'none' }}>
-                    {[{ id: 'ai', label: '✨ AI' }, { id: 'onway', label: '🛣️ On the Way' }, { id: 'nearby', label: '🔍 Nearby' }].map(tab => (
+                    {[{ id: 'onway', label: '🛣️ Must Visits' }, { id: 'nearby', label: '🔍 Search along route' }].map(tab => (
                         <button type="button"
                             key={tab.id}
                             onClick={() => setSidebarTab(tab.id)}
                             style={{
-                                flex: '0 0 auto', padding: isMobile ? '8px 12px' : '8px 14px', borderRadius: 20, fontSize: isMobile ? 12 : 13, fontWeight: 700, cursor: 'pointer', border: '1.5px solid',
+                                flex: '0 0 auto', padding: isMobile ? '8px 11px' : '8px 12px', borderRadius: 20, fontSize: isMobile ? 12 : 12.5, fontWeight: 700, cursor: 'pointer', border: '1.5px solid',
                                 background: sidebarTab === tab.id ? '#0f172a' : '#fff',
                                 color: sidebarTab === tab.id ? '#fff' : '#6b7280',
                                 borderColor: sidebarTab === tab.id ? '#0f172a' : '#e2e8f0',
@@ -1890,134 +2038,147 @@ function ItineraryContent({ onOpenMap }) {
                 </div>
 
                 <div style={{ flex: 1, padding: '0 16px', overflowY: 'auto' }}>
-                    {/* AI Suggestions Tab */}
-                    {sidebarTab === 'ai' && (
+                    {/* Must Visits Tab */}
+                    {sidebarTab === 'onway' && (
                         <>
-                            <p style={{ fontSize: 13, color: '#64748b', marginBottom: 16, lineHeight: 1.5 }}>AI-powered recommendations based on your route</p>
-                            {loadingAI ? (
-                                <div style={{ textAlign: 'center', padding: 40 }}>
-                                    <div className="spinner spinner-sm" style={{ borderTopColor: '#0f172a', marginBottom: 12 }}></div>
-                                    <div style={{ fontSize: 13, color: '#64748b' }}>Finding local gems...</div>
+                            <p style={{ fontSize: 13, color: '#64748b', marginBottom: 16, lineHeight: 1.5 }}>
+                                {routeLegsList.length > 0 ? 'Must-visit stops between your route checkpoints' : 'Must-visit places for your trip'}
+                            </p>
+                            {(loadingOnWay || loadingMoreOnWay) && shownOnWay.length === 0 ? (
+                                <div style={{ textAlign: 'center', padding: 32 }}>
+                                    <div className="spinner spinner-sm" style={{ borderTopColor: '#0f172a', margin: '0 auto 10px' }} />
+                                    <div style={{ fontSize: 13, color: '#64748b' }}>Finding must-visits along your route…</div>
                                 </div>
-                            ) : (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                                    {shownSuggestions.length === 0 && (
-                                        <div style={{ textAlign: 'center', padding: '24px 8px', fontSize: 13, color: '#64748b', lineHeight: 1.5 }}>
-                                            {aiSuggestions.length ? 'Everything suggested so far is already in your trip.' : 'No suggestions yet.'}
-                                        </div>
-                                    )}
-                                    {shownSuggestions.map((sug, i) => (
-                                        <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 12, padding: 12, border: '1px solid #f1f5f9', borderRadius: 12, cursor: 'pointer', transition: 'border 200ms' }} onMouseEnter={e => e.currentTarget.style.borderColor = '#94a3b8'} onMouseLeave={e => e.currentTarget.style.borderColor = '#f1f5f9'}>
-                                            <PlaceThumb place={sug} size={60} radius={8} />
-                                            <div style={{ flex: 1 }}>
-                                                <div style={{ fontSize: 14, fontWeight: 600, color: '#0f172a', marginBottom: 4, lineHeight: 1.2 }}>{sug.name}</div>
-                                                <div style={{ fontSize: 12, color: '#64748b' }}>{sug.category} · {1 + (i % 2)} hr</div>
+                            ) : shownOnWay.length > 0 ? (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                                    {shownOnWay.map((r, i) => {
+                                        const isAdding = addingKeys.has(placeKeyOf(r));
+                                        return (
+                                            <div key={r.googlePlaceId || r.placeId || `${r.name}-${i}`} style={{ display: 'flex', gap: 10, padding: '10px 12px', border: '1px solid #e2e8f0', borderRadius: 10, alignItems: 'flex-start' }}>
+                                                <PlaceThumb place={r} size={52} radius={8} />
+                                                <div style={{ flex: 1, minWidth: 0 }}>
+                                                    {r.between && <div style={{ fontSize: 11, color: '#1E3A8A', fontWeight: 700, marginBottom: 2 }}>🛣️ {r.between}</div>}
+                                                    <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a', lineHeight: 1.3 }}>{r.name}</div>
+                                                    {r.description && (
+                                                        <div style={{ fontSize: 11, color: '#64748b', marginTop: 2, lineHeight: 1.4, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                                                            {r.description}
+                                                        </div>
+                                                    )}
+                                                    {(r.rating || r.estimatedMinutes) && (
+                                                        <div style={{ display: 'flex', gap: 8, marginTop: 4, fontSize: 11, color: '#64748b', alignItems: 'center' }}>
+                                                            {r.rating && <span style={{ color: '#d97706', fontWeight: 600 }}>⭐ {r.rating}</span>}
+                                                            {r.estimatedMinutes && <span>⏱ {formatShort(r.estimatedMinutes)}</span>}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                                <button type="button"
+                                                    disabled={isAdding}
+                                                    onClick={() => addToItinerary(r)}
+                                                    style={{ flexShrink: 0, background: '#EEF3FC', color: '#1E3A8A', border: 'none', borderRadius: 8, padding: '5px 10px', fontSize: 11, fontWeight: 700, cursor: isAdding ? 'default' : 'pointer', opacity: isAdding ? 0.65 : 1, alignSelf: 'center', whiteSpace: 'nowrap', minHeight: 32 }}
+                                                >{isAdding ? 'Adding…' : '+ Add'}</button>
                                             </div>
-                                        </div>
-                                    ))}
-                                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAiRefresh(n => n + 1)} style={{ alignSelf: 'center' }}>
-                                        ✨ More ideas
+                                        );
+                                    })}
+                                    {onWayError && (
+                                        <p style={{ fontSize: 12, color: '#64748b', textAlign: 'center', margin: '4px 0 0' }}>Couldn’t load more places just now.</p>
+                                    )}
+                                    {!onWayError && onWayNoMore && (
+                                        <p style={{ fontSize: 12, color: '#64748b', textAlign: 'center', margin: '4px 0 0' }}>No more new stops found along this route.</p>
+                                    )}
+                                    <button type="button"
+                                        className="btn btn-secondary btn-sm"
+                                        onClick={() => loadMustVisits({ initialLoad: false })}
+                                        disabled={loadingOnWay || loadingMoreOnWay}
+                                        style={{ alignSelf: 'center', width: '100%', justifyContent: 'center', marginTop: 4 }}
+                                    >
+                                        {loadingMoreOnWay ? 'Loading more…' : onWayError ? 'Try again' : '+ Load more'}
+                                    </button>
+                                </div>
+                            ) : !routeLegsList.length && !fallbackArea ? (
+                                <p style={{ fontSize: 12, color: '#94a3b8' }}>Add stops to your trip to see must-visit places along your route.</p>
+                            ) : (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 12, textAlign: 'center', padding: '16px 4px' }}>
+                                    <div style={{ fontSize: 13, color: '#64748b', lineHeight: 1.5 }}>
+                                        {onWayError
+                                            ? 'Couldn’t load must-visit stops right now.'
+                                            : onWayResults.length > 0
+                                                ? 'All loaded stops are already in your trip.'
+                                                : 'No must-visit stops found yet.'}
+                                    </div>
+                                    <button type="button"
+                                        className="btn btn-secondary btn-sm"
+                                        onClick={() => loadMustVisits({ initialLoad: onWayError && onWayResults.length === 0 })}
+                                        disabled={loadingOnWay || loadingMoreOnWay}
+                                        style={{ alignSelf: 'center', width: '100%', justifyContent: 'center' }}
+                                    >
+                                        {onWayError ? 'Try again' : '+ Load more'}
                                     </button>
                                 </div>
                             )}
                         </>
                     )}
 
-                    {/* On the Way Tab */}
-                    {sidebarTab === 'onway' && (
-                        <>
-                            <p style={{ fontSize: 13, color: '#64748b', marginBottom: 16 }}>Must-visit stops between your route checkpoints</p>
-                            <button type="button"
-                                onClick={findStopsOnRoute}
-                                disabled={loadingOnWay || !routeLegsList.length}
-                                style={{ width: '100%', padding: '10px', borderRadius: 10, border: 'none', background: '#0f172a', color: '#fff', fontWeight: 700, fontSize: 13, cursor: 'pointer', marginBottom: 16, minHeight:40 }}
-                            >{loadingOnWay ? 'Fetching…' : '🛣️ Find stops on my route'}</button>
-                            {!routeLegsList.length && (
-                                <p style={{ fontSize: 12, color: '#94a3b8', marginTop: -8 }}>Your stops are close together, so there's no long drive to search along.</p>
-                            )}
-                            {shownOnWay.length > 0 && (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                                    {shownOnWay.map((r, i) => (
-                                        <div key={i} style={{ display: 'flex', gap: 10, padding: '10px 12px', border: '1px solid #e2e8f0', borderRadius: 10, alignItems: 'flex-start' }}>
-                                            <PlaceThumb place={r} size={52} radius={8} />
-                                            <div style={{ flex: 1, minWidth: 0 }}>
-                                                <div style={{ fontSize: 11, color: '#1E3A8A', fontWeight: 700, marginBottom: 2 }}>🛣️ {r.between}</div>
-                                                <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.name}</div>
-                                                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.description}</div>
-                                            </div>
-                                            <button type="button"
-                                                onClick={() => addToItinerary(r)}
-                                                style={{ flexShrink: 0, background: '#EEF3FC', color: '#1E3A8A', border: 'none', borderRadius: 8, padding: '5px 10px', fontSize: 11, fontWeight: 700, cursor: 'pointer', alignSelf: 'center', whiteSpace: 'nowrap', minHeight: 32 }}
-                                            >+ Add</button>
-                                        </div>
-                                    ))}
-                                </div>
-                            )}
-                        </>
-                    )}
-
-                    {/* Nearby Tab */}
+                    {/* Search along route Tab */}
                     {sidebarTab === 'nearby' && (
                         <>
-                            <p style={{ fontSize: 13, color: '#64748b', marginBottom: 12 }}>Search for places near your current stops</p>
+                            <p style={{ fontSize: 13, color: '#64748b', marginBottom: 12 }}>Search for places along your route</p>
                             <div style={{ display: 'flex', gap: 8, marginBottom: nearbyResults.length ? 12 : 0, alignItems: 'center' }}>
                                 <div style={{ flex: 1 }}>
                                     <LocationAutocomplete
                                         value={nearbyQuery}
                                         onChange={(val) => setNearbyQuery(val)}
-                                        onSelect={async (p) => {
-                                            const query = p ? p.name : nearbyQuery;
-                                            if (!query || !orderedPlaces[0]) return;
-                                            setLoadingNearby(true);
-                                            try {
-                                                const { searchNearby } = await import('../services/placesService');
-                                                const r = await searchNearby({ lat: orderedPlaces[0].lat, lng: orderedPlaces[0].lng, query });
-                                                setNearbyResults(r);
-                                            } catch (e) { console.error(e); } finally { setLoadingNearby(false); }
-                                        }}
-                                        placeholder="e.g. cafe, temple, beach..."
+                                        onSelect={(p) => { if (p?.name) runRouteSearch(p.name); }}
+                                        onEnterText={(q) => runRouteSearch(q)}
+                                        placeholder="e.g. cafe, restaurant, viewpoint..."
                                     />
                                 </div>
                                 <button type="button"
-                                    onClick={async () => {
-                                        if (!nearbyQuery.trim() || !orderedPlaces[0]) return;
-                                        setLoadingNearby(true);
-                                        try {
-                                            const { searchNearby } = await import('../services/placesService');
-                                            const r = await searchNearby({ lat: orderedPlaces[0].lat, lng: orderedPlaces[0].lng, query: nearbyQuery.trim() });
-                                            setNearbyResults(r);
-                                        } catch (e) { console.error(e); } finally { setLoadingNearby(false); }
-                                    }}
+                                    disabled={loadingNearby || !nearbyQuery.trim()}
+                                    onClick={() => runRouteSearch(nearbyQuery)}
                                     style={{ flexShrink: 0, padding: '8px 14px', borderRadius: 8, border: 'none', background: '#0f172a', color: '#fff', fontWeight: 700, cursor: 'pointer', fontSize: 13, minHeight: 36 }}
                                 >{loadingNearby ? '…' : '🔍'}</button>
                             </div>
                             {loadingNearby && (
                                 <div style={{ textAlign: 'center', padding: 20 }}>
                                     <div className="spinner spinner-sm" style={{ borderTopColor: '#0f172a', margin: '0 auto 8px' }} />
-                                    <div style={{ fontSize: 12, color: '#64748b' }}>Searching nearby…</div>
+                                    <div style={{ fontSize: 12, color: '#64748b' }}>Searching along route…</div>
                                 </div>
                             )}
+                            {!loadingNearby && nearbySearched && nearbyResults.length === 0 && (
+                                <p style={{ fontSize: 12, color: '#64748b', textAlign: 'center', marginTop: 16 }}>No places found along your route for that search.</p>
+                            )}
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: nearbyResults.length ? 4 : 0 }}>
-                                {nearbyResults.map((r, i) => (
-                                    <div key={i} style={{ display: 'flex', gap: 10, padding: '10px 12px', border: '1px solid #e2e8f0', borderRadius: 10, alignItems: 'flex-start' }}>
-                                        <PlaceThumb place={r} size={52} radius={8} />
-                                        <div style={{ flex: 1, minWidth: 0 }}>
-                                            <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.name}</div>
-                                            <div style={{ fontSize: 11, color: '#64748b', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.description}</div>
-                                            {r.rating && <div style={{ fontSize: 10, color: '#f59e0b', marginTop: 2 }}>⭐ {r.rating}</div>}
+                                {nearbyResults.map((r, i) => {
+                                    const isAdding = addingKeys.has(placeKeyOf(r));
+                                    return (
+                                        <div key={r.placeId || `${r.name}-${i}`} style={{ display: 'flex', gap: 10, padding: '10px 12px', border: '1px solid #e2e8f0', borderRadius: 10, alignItems: 'flex-start' }}>
+                                            <PlaceThumb place={r} size={52} radius={8} />
+                                            <div style={{ flex: 1, minWidth: 0 }}>
+                                                <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a', lineHeight: 1.3 }}>{r.name}</div>
+                                                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.description}</div>
+                                                {(r.rating || r.routeDistanceKm != null) && (
+                                                    <div style={{ display: 'flex', gap: 8, marginTop: 3, fontSize: 10, color: '#64748b', alignItems: 'center', flexWrap: 'wrap' }}>
+                                                        {r.rating && <span style={{ color: '#d97706', fontWeight: 600 }}>⭐ {r.rating}</span>}
+                                                        {r.routeDistanceKm != null && (
+                                                            <span>{r.routeDistanceKm < 1 ? 'On route' : `~${r.routeDistanceKm.toFixed(1)} km off route`}</span>
+                                                        )}
+                                                    </div>
+                                                )}
+                                            </div>
+                                            <button type="button"
+                                                disabled={isAdding}
+                                                onClick={() => addToItinerary(r)}
+                                                style={{ flexShrink: 0, background: '#EEF3FC', color: '#1E3A8A', border: 'none', borderRadius: 8, padding: '5px 10px', fontSize: 11, fontWeight: 700, cursor: isAdding ? 'default' : 'pointer', opacity: isAdding ? 0.65 : 1, alignSelf: 'center', whiteSpace: 'nowrap', minHeight: 32 }}
+                                            >{isAdding ? 'Adding…' : '+ Add'}</button>
                                         </div>
-                                        <button type="button"
-                                            onClick={() => addToItinerary(r)}
-                                            style={{ flexShrink: 0, background: '#EEF3FC', color: '#1E3A8A', border: 'none', borderRadius: 8, padding: '5px 10px', fontSize: 11, fontWeight: 700, cursor: 'pointer', alignSelf: 'center', whiteSpace: 'nowrap', minHeight: 32 }}
-                                        >+ Add</button>
-                                    </div>
-                                ))}
+                                    );
+                                })}
                             </div>
                         </>
                     )}
                 </div>
             </div>
-            )}
+            ))}
 
             {/* Break Edit Modal */}
             <Modal open={!!editingBreak} onClose={() => setEditingBreak(null)} title={editingBreak?.isNew ? 'Add Break' : 'Edit Break'}>
@@ -2036,10 +2197,10 @@ function ItineraryContent({ onOpenMap }) {
                             <label style={{ fontSize: 12, fontWeight: 600, color: '#475569', marginBottom: 6, display: 'block' }}>Duration (minutes)</label>
                             <input
                                 type="number"
-                                min={5}
+                                min={1}
                                 step={5}
                                 value={editingBreak.duration}
-                                onChange={e => setEditingBreak(p => ({ ...p, duration: parseInt(e.target.value) || 15 }))}
+                                onChange={e => setEditingBreak(p => ({ ...p, duration: e.target.value }))}
                                 style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 15, outline: 'none', boxSizing: 'border-box' }}
                             />
                         </div>
@@ -2050,7 +2211,7 @@ function ItineraryContent({ onOpenMap }) {
                                 min={0}
                                 step={5}
                                 value={editingBreak.afterDriveMinutes}
-                                onChange={e => setEditingBreak(p => ({ ...p, afterDriveMinutes: parseInt(e.target.value) || 0 }))}
+                                onChange={e => setEditingBreak(p => ({ ...p, afterDriveMinutes: e.target.value }))}
                                 style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 15, outline: 'none', boxSizing: 'border-box' }}
                             />
                         </div>

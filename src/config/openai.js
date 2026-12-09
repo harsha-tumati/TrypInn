@@ -43,7 +43,12 @@ const openai = {
 function readJson(response, { listKey, objectKey } = {}) {
     const raw = response.choices?.[0]?.message?.content || '';
     const text = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-    const parsed = JSON.parse(text);
+    let parsed = JSON.parse(text);
+    // Sometimes the whole answer comes wrapped in a list: [{ "suggestions": [...] }].
+    if (Array.isArray(parsed) && parsed.length === 1 && parsed[0] && typeof parsed[0] === 'object'
+        && Object.values(parsed[0]).some(Array.isArray)) {
+        parsed = parsed[0];
+    }
     if (listKey) {
         if (Array.isArray(parsed)) return { [listKey]: parsed };
         if (parsed && !Array.isArray(parsed[listKey])) {

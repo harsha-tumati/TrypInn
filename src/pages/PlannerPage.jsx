@@ -29,7 +29,7 @@ import DraftClaimBanner from '../components/DraftClaimBanner';
 import { formatBestTime } from '../utils/bestTime';
 import usePageSeo from '../hooks/usePageSeo';
 import { publicSummaryFor } from '../utils/publicTrips';
-import { prefetchedRouteStops } from '../utils/routeStopsPrefetch';
+import { prefetchedRouteStops, keepAlongRoute } from '../utils/routeStopsPrefetch';
 import { isAmong } from '../utils/placeMatch';
 import { bestInsertIndex, centreOf } from '../utils/routeInsert';
 
@@ -480,7 +480,8 @@ function RouteModal({ fromName, toName, fromCoords, toCoords, existingStopsNames
         lng: (fromCoords.lng + toCoords.lng) / 2,
         km: haversineKm(fromCoords.lat, fromCoords.lng, toCoords.lat, toCoords.lng),
       } : (fromCoords || toCoords) ? { ...(fromCoords || toCoords), km: 0 } : null;
-      const enriched = await enrichPlacesWithGoogle(aiPlaces, fromName, { near }).catch(() => aiPlaces);
+      const enriched = await keepAlongRoute(
+        await enrichPlacesWithGoogle(aiPlaces, fromName, { near }).catch(() => aiPlaces), fromCoords, toCoords);
       const newPlaces = [...places, ...enriched];
       setPlaces(newPlaces);
       setCache(c => ({ ...c, [cacheKey]: newPlaces }));
@@ -1501,10 +1502,10 @@ function PlannerContent({ onOpenMap }) {
 
         {/* On phones and tablets the discovery tools open from the "Discover
             nearby" button under the stops instead of a pull-up bar. */}
-        {!isNarrow && <div className="planner-discover-head">Discover more places</div>}
+        {!isNarrow && !isGuest && <div className="planner-discover-head">Discover more places</div>}
 
         {/* Sidebar content — scrollable */}
-        {!isNarrow && (
+        {!isNarrow && !isGuest && (
         <div id="planner-discover-panel" className="planner-sidebar-content">
           {discoverBody}
         </div>

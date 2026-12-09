@@ -207,6 +207,8 @@ export default function ChatPage() {
     const avatarSize = 'clamp(32px, 4vw, 40px)';
     const headerAvatarSize = 'clamp(26px, 3.4vw, 32px)';
 
+    if (isGuest) return null;
+
     return (
         <div className="chat-container" style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', fontFamily: 'var(--font)' }}>
             {/* Header */}

@@ -1,9 +1,10 @@
 // src/context/TripContext.jsx
-import { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import { createContext, useCallback, useContext, useState, useEffect, useMemo } from 'react';
 import { isTripClaimed } from '../utils/draftTrips';
 import { useAuth } from './AuthContext';
 
 const TripContext = createContext(null);
+const EMPTY = [];
 
 async function loadFirebase() {
     const [{ db }, { collection, doc, onSnapshot, query, where, orderBy, getDoc }] =
@@ -17,62 +18,63 @@ async function loadFirebase() {
 export function TripProvider({ children }) {
     const { user } = useAuth();
     const [selectedTrip, setSelectedTrip] = useState(null);
-    const [places, setPlaces] = useState([]);
-    const [polls, setPolls] = useState([]);
-    const [messages, setMessages] = useState([]);
-    const [expenses, setExpenses] = useState([]);
-    const [members, setMembers] = useState([]);
-    const [joinRequests, setJoinRequests] = useState([]); // people asking to join, awaiting approval
-    const [routeResult, setRouteResult] = useState(null);
-    const [activeTripId, setActiveTripId] = useState(null);
-    const [collabActive, setCollabActive] = useState(false);
+    const [placesState, setPlacesState] = useState({ tripId: null, items: EMPTY });
+    const [pollsState, setPollsState] = useState({ tripId: null, items: EMPTY });
+    const [messagesState, setMessagesState] = useState({ tripId: null, items: EMPTY });
+    const [expensesState, setExpensesState] = useState({ tripId: null, items: EMPTY });
+    const [membersState, setMembersState] = useState({ tripId: null, members: EMPTY, joinRequests: EMPTY });
+    const [routeState, setRouteState] = useState({ tripId: null, value: null });
 
     const currentTripId = selectedTrip?.id ?? null;
     const collaborationReady = isTripClaimed(selectedTrip);
 
-    // Reset derived state when the active trip changes — must be in useEffect
-    // to avoid React's "setState during render" warning and cascading renders.
-    useEffect(() => {
-        if (currentTripId !== activeTripId) {
-            setActiveTripId(currentTripId);
-            setPlaces([]);
-            setPolls([]);
-            setMessages([]);
-            setExpenses([]);
-            setMembers([]);
-            setJoinRequests([]);
-            setRouteResult(null);
-        }
-    }, [currentTripId, activeTripId]);
+    const places = currentTripId && placesState.tripId === currentTripId ? placesState.items : EMPTY;
+    const members = currentTripId && collaborationReady && membersState.tripId === currentTripId ? membersState.members : EMPTY;
+    const joinRequests = currentTripId && collaborationReady && membersState.tripId === currentTripId ? membersState.joinRequests : EMPTY;
+    const membersReady = !collaborationReady || membersState.tripId === currentTripId;
 
-    useEffect(() => {
-        if (collaborationReady !== collabActive) {
-            setCollabActive(collaborationReady);
-            if (!collaborationReady) {
-                setPolls([]);
-                setMessages([]);
-                setExpenses([]);
-                setMembers([]);
-                setJoinRequests([]);
-            }
-        }
-    }, [collaborationReady, collabActive]);
+    const isTripMember = !!user && !!selectedTrip && (
+        selectedTrip.createdBy === user.uid || members.some(m => m.uid === user.uid)
+    );
+    const collabContentReady = collaborationReady && isTripMember;
+
+    const polls = currentTripId && collabContentReady && pollsState.tripId === currentTripId ? pollsState.items : EMPTY;
+    const messages = currentTripId && collabContentReady && messagesState.tripId === currentTripId ? messagesState.items : EMPTY;
+    const expenses = currentTripId && collabContentReady && expensesState.tripId === currentTripId ? expensesState.items : EMPTY;
+    const routeResult = currentTripId && routeState.tripId === currentTripId ? routeState.value : null;
+
+    const setMembers = useCallback((next) => {
+        setMembersState(prev => ({
+            ...prev,
+            tripId: currentTripId,
+            members: typeof next === 'function' ? next(prev.tripId === currentTripId ? prev.members : EMPTY) : next,
+        }));
+    }, [currentTripId]);
+
+    const setRouteResult = useCallback((next) => {
+        setRouteState(prev => ({
+            tripId: currentTripId,
+            value: typeof next === 'function' ? next(prev.tripId === currentTripId ? prev.value : null) : next,
+        }));
+    }, [currentTripId]);
 
     // Real-time listener for places in the selected trip
     useEffect(() => {
         if (!currentTripId) return;
         let unsub = null;
+        let cancelled = false;
         (async () => {
             const { db, collection, query, where, onSnapshot } = await loadFirebase();
+            if (cancelled) return;
             const q = query(
                 collection(db, 'places'),
                 where('tripId', '==', currentTripId)
             );
             unsub = onSnapshot(q, (snap) => {
-                setPlaces(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+                setPlacesState({ tripId: currentTripId, items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
             });
         })();
-        return () => { if (unsub) unsub(); };
+        return () => { cancelled = true; if (unsub) unsub(); };
     }, [currentTripId]);
 
     // Keyed on the order's contents, not the array: the trip doc is live, and
@@ -80,7 +82,7 @@ export function TripProvider({ children }) {
     // it changed — which would re-sort and re-render every page using places.
     const placeOrderKey = selectedTrip?.placeOrder?.join(',') ?? '';
     const sortedPlaces = useMemo(() => {
-        if (!places) return [];
+        if (!places.length) return EMPTY;
         const copy = [...places];
         const placeOrder = placeOrderKey ? placeOrderKey.split(',') : [];
         if (placeOrder.length > 0) {
@@ -98,57 +100,63 @@ export function TripProvider({ children }) {
 
     // Real-time listener for polls
     useEffect(() => {
-        if (!currentTripId || !collaborationReady) return;
+        if (!currentTripId || !collabContentReady) return;
         let unsub = null;
+        let cancelled = false;
         (async () => {
             const { db, collection, query, where, orderBy, onSnapshot } = await loadFirebase();
+            if (cancelled) return;
             const q = query(
                 collection(db, 'polls'),
                 where('tripId', '==', currentTripId),
                 orderBy('createdAt', 'desc')
             );
             unsub = onSnapshot(q, (snap) => {
-                setPolls(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+                setPollsState({ tripId: currentTripId, items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
             });
         })();
-        return () => { if (unsub) unsub(); };
-    }, [currentTripId, collaborationReady]);
+        return () => { cancelled = true; if (unsub) unsub(); };
+    }, [currentTripId, collabContentReady]);
 
     // Real-time listener for chat messages
     useEffect(() => {
-        if (!currentTripId || !collaborationReady) return;
+        if (!currentTripId || !collabContentReady) return;
         let unsub = null;
+        let cancelled = false;
         (async () => {
             const { db, collection, query, where, orderBy, onSnapshot } = await loadFirebase();
+            if (cancelled) return;
             const q = query(
                 collection(db, 'messages'),
                 where('tripId', '==', currentTripId),
                 orderBy('timestamp', 'asc')
             );
             unsub = onSnapshot(q, (snap) => {
-                setMessages(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+                setMessagesState({ tripId: currentTripId, items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
             });
         })();
-        return () => { if (unsub) unsub(); };
-    }, [currentTripId, collaborationReady]);
+        return () => { cancelled = true; if (unsub) unsub(); };
+    }, [currentTripId, collabContentReady]);
 
     // Real-time listener for expenses
     useEffect(() => {
-        if (!currentTripId || !collaborationReady) return;
+        if (!currentTripId || !collabContentReady) return;
         let unsub = null;
+        let cancelled = false;
         (async () => {
             const { db, collection, query, where, orderBy, onSnapshot } = await loadFirebase();
+            if (cancelled) return;
             const q = query(
                 collection(db, 'expenses'),
                 where('tripId', '==', currentTripId),
                 orderBy('timestamp', 'desc')
             );
             unsub = onSnapshot(q, (snap) => {
-                setExpenses(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+                setExpensesState({ tripId: currentTripId, items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
             });
         })();
-        return () => { if (unsub) unsub(); };
-    }, [currentTripId, collaborationReady]);
+        return () => { cancelled = true; if (unsub) unsub(); };
+    }, [currentTripId, collabContentReady]);
 
     // Real-time listener for trip members (includes live location)
     useEffect(() => {
@@ -159,6 +167,7 @@ export function TripProvider({ children }) {
 
         (async () => {
             const { db, collection, query, where, onSnapshot, getDoc, doc } = await loadFirebase();
+            if (!isMounted) return;
             const q = query(
                 collection(db, 'tripMembers'),
                 where('tripId', '==', currentTripId)
@@ -188,8 +197,11 @@ export function TripProvider({ children }) {
                 );
 
                 if (!isMounted) return;
-                setMembers(enrichedMembers.filter((m) => m.role !== 'pending'));
-                setJoinRequests(enrichedMembers.filter((m) => m.role === 'pending'));
+                setMembersState({
+                    tripId: currentTripId,
+                    members: enrichedMembers.filter((m) => m.role !== 'pending'),
+                    joinRequests: enrichedMembers.filter((m) => m.role === 'pending'),
+                });
             });
         })();
 
@@ -209,6 +221,7 @@ export function TripProvider({ children }) {
                 messages,
                 expenses,
                 members,
+                membersReady,
                 setMembers,
                 joinRequests,
                 routeResult,

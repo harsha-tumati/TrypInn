@@ -2,6 +2,7 @@ import React from 'react';
 import { useTrip } from '../context/TripContext';
 import { Users, Shield } from 'lucide-react';
 import { useIsTripOrganiser } from '../components/ShareTripDialog';
+import { useGuestMode } from '../context/GuestModeContext';
 import JoinRequestsList from '../components/JoinRequestsList';
 import usePageSeo from '../hooks/usePageSeo';
 
@@ -9,6 +10,9 @@ export default function MembersPage() {
     usePageSeo({ title: 'Trip Members', robots: 'noindex, nofollow' });
     const { members, joinRequests } = useTrip();
     const isOrganiser = useIsTripOrganiser();
+    const isGuest = useGuestMode();
+
+    if (isGuest) return null;
 
     // Determine deterministic vivid colours for members
     const memberColors = [
