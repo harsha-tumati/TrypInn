@@ -3922,6 +3922,42 @@ html.kb-open .trip-bottom-nav { display: none !important; }
 }
 .tm-quickchip:hover { border-color: var(--accent); color: var(--accent-deep); }
 
+/* Quick category tags under Search along route (Itinerary right sidebar) */
+.route-quick-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.route-quick-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #334155;
+  font-family: var(--font);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
+}
+.route-quick-tag:hover {
+  border-color: rgba(30, 58, 138, 0.35);
+  background: #eef3fc;
+  color: #1e3a8a;
+}
+.route-quick-tag.is-active {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.16);
+}
+
 /* Back to Plan / Itinerary — top-right of the map */
 .tm-back {
   display: inline-flex;

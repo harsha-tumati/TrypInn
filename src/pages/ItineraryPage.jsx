@@ -26,6 +26,16 @@ import { prefetchRegion } from '../utils/regionPrefetch';
 import { googleMapsRouteUrl } from '../utils/googleMapsRoute';
 import { findPlaceIdNear } from '../services/placesService';
 
+const ROUTE_QUICK_TAGS = [
+    { id: 'cafes', label: 'Cafes', icon: '☕', query: 'cafe' },
+    { id: 'restaurants', label: 'Restaurants', icon: '🍽️', query: 'restaurant' },
+    { id: 'bunks', label: 'Bunks', icon: '⛽', query: 'petrol bunk' },
+    { id: 'hotels', label: 'Hotels', icon: '🏨', query: 'hotel' },
+    { id: 'atms', label: 'ATMs', icon: '🏧', query: 'ATM' },
+    { id: 'pharmacy', label: 'Pharmacy', icon: '💊', query: 'pharmacy' },
+    { id: 'restrooms', label: 'Restrooms', icon: '🚻', query: 'restroom' },
+];
+
 // ── Keeping the schedule steady ─────────────────────────────────────────────
 // Leaving this tab unmounts the page. Without help it came back blank and
 // rebuilt itself — default durations, no route, then the route and AI timings
@@ -283,9 +293,14 @@ function ItineraryContent({ onOpenMap }) {
     const [sidebarTab, setSidebarTab] = useState(initial.sidebarTab === 'nearby' ? 'nearby' : 'onway'); // 'onway' | 'nearby'
     const [sidebarMinimized, setSidebarMinimized] = useState(true);
     const [nearbyQuery, setNearbyQuery] = useState(initial.nearbyQuery || '');
+    const [activeRouteQuery, setActiveRouteQuery] = useState(
+        initial.activeRouteQuery || (initial.nearbyResults?.length ? initial.nearbyQuery || '' : ''),
+    );
     const [nearbyResults, setNearbyResults] = useState(initial.nearbyResults || []);
     const [loadingNearby, setLoadingNearby] = useState(false);
     const [nearbySearched, setNearbySearched] = useState(Boolean(initial.nearbyResults?.length));
+    const nearbyReqRef = useRef(0);
+    const routeSearchCacheRef = useRef(new Map());
     const [onWayResults, setOnWayResults] = useState(initial.onWayResults || []);
     const [onWayExcluded, setOnWayExcluded] = useState(initial.onWayExcluded || []);
     const [loadingOnWay, setLoadingOnWay] = useState(false);
@@ -301,11 +316,11 @@ function ItineraryContent({ onOpenMap }) {
             dayStartTime, placeDurations, userOverrides, aiDaysMeta, aiDurations, cancelledBreaks, deletedBreaks,
             manualBreaks, forcedDayBreaks, forcedDayMerges, removedNightStays, timeEdits, openLegs, activeView,
             remoteJson, lastWrittenJson,
-            sidebarTab, nearbyQuery, nearbyResults, onWayResults, onWayExcluded,
+            sidebarTab, nearbyQuery, activeRouteQuery, nearbyResults, onWayResults, onWayExcluded,
         });
     }, [tripId, dayStartTime, placeDurations, userOverrides, aiDaysMeta, aiDurations, cancelledBreaks, deletedBreaks,
         manualBreaks, forcedDayBreaks, forcedDayMerges, removedNightStays, timeEdits, openLegs, activeView, remoteJson, lastWrittenJson,
-        sidebarTab, nearbyQuery, nearbyResults, onWayResults, onWayExcluded]);
+        sidebarTab, nearbyQuery, activeRouteQuery, nearbyResults, onWayResults, onWayExcluded]);
 
     // Sort places by saved order. Memoised so its identity is stable across
     // renders — effects can depend on it directly without signature hacks.
@@ -802,17 +817,26 @@ function ItineraryContent({ onOpenMap }) {
             ...(hasCoords(selectedTrip?.endingPoint) ? [selectedTrip.endingPoint] : []),
         ];
         if (!points.length) return;
-        setLoadingNearby(true);
+        const cacheKey = `${routeSig}::${query.toLowerCase()}`;
+        const reqId = ++nearbyReqRef.current;
+        setActiveRouteQuery(query);
         setNearbySearched(true);
+        if (routeSearchCacheRef.current.has(cacheKey)) {
+            setNearbyResults(routeSearchCacheRef.current.get(cacheKey));
+            setLoadingNearby(false);
+            return;
+        }
+        setLoadingNearby(true);
         try {
             const path = itineraryRoute?.routes?.[0]?.overview_path?.map(pt => ({ lat: pt.lat(), lng: pt.lng() })) || null;
             const { searchAlongRoute } = await import('../services/placesService');
             const r = await searchAlongRoute({ points, path, query });
-            setNearbyResults(r);
+            routeSearchCacheRef.current.set(cacheKey, r);
+            if (nearbyReqRef.current === reqId) setNearbyResults(r);
         } catch (e) {
             console.error(e);
         } finally {
-            setLoadingNearby(false);
+            if (nearbyReqRef.current === reqId) setLoadingNearby(false);
         }
     };
     useEffect(() => {
@@ -2171,15 +2195,15 @@ function ItineraryContent({ onOpenMap }) {
                     {/* Search along route Tab */}
                     {sidebarTab === 'nearby' && (
                         <>
-                            <p style={{ fontSize: 13, color: '#64748b', marginBottom: 12 }}>Search for places along your route</p>
-                            <div style={{ display: 'flex', gap: 8, marginBottom: nearbyResults.length ? 12 : 0, alignItems: 'center' }}>
+                            <p style={{ fontSize: 13, color: '#64748b', marginBottom: 10 }}>Search for places along your route</p>
+                            <div style={{ display: 'flex', gap: 8, marginBottom: 10, alignItems: 'center' }}>
                                 <div style={{ flex: 1 }}>
                                     <LocationAutocomplete
                                         value={nearbyQuery}
                                         onChange={(val) => setNearbyQuery(val)}
                                         onSelect={(p) => { if (p?.name) runRouteSearch(p.name); }}
                                         onEnterText={(q) => runRouteSearch(q)}
-                                        placeholder="e.g. cafe, restaurant, viewpoint..."
+                                        placeholder="e.g. cafe, restaurant, petrol bunk..."
                                     />
                                 </div>
                                 <button type="button"
@@ -2187,6 +2211,26 @@ function ItineraryContent({ onOpenMap }) {
                                     onClick={() => runRouteSearch(nearbyQuery)}
                                     style={{ flexShrink: 0, padding: '8px 14px', borderRadius: 8, border: 'none', background: '#0f172a', color: '#fff', fontWeight: 700, cursor: 'pointer', fontSize: 13, minHeight: 36 }}
                                 >{loadingNearby ? '…' : '🔍'}</button>
+                            </div>
+                            <div className="route-quick-tags" role="group" aria-label="Quick categories along route">
+                                {ROUTE_QUICK_TAGS.map((tag) => {
+                                    const isActive = activeRouteQuery.trim().toLowerCase() === tag.query.toLowerCase();
+                                    return (
+                                        <button
+                                            key={tag.id}
+                                            type="button"
+                                            className={`route-quick-tag${isActive ? ' is-active' : ''}`}
+                                            aria-pressed={isActive}
+                                            onClick={() => {
+                                                setNearbyQuery(tag.query);
+                                                runRouteSearch(tag.query);
+                                            }}
+                                        >
+                                            <span aria-hidden="true">{tag.icon}</span>
+                                            <span>{tag.label}</span>
+                                        </button>
+                                    );
+                                })}
                             </div>
                             {loadingNearby && (
                                 <div style={{ textAlign: 'center', padding: 20 }}>
